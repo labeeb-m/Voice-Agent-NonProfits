@@ -1,6 +1,7 @@
 from fastapi import APIRouter
 
-from app.api.routes import nonprofits
+from app.api.routes import calls, nonprofits
 
 api_router = APIRouter()
 api_router.include_router(nonprofits.router)
+api_router.include_router(calls.router)

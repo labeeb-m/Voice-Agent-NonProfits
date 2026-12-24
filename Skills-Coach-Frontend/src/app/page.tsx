@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 const BACKEND_URL =
   process.env.NEXT_PUBLIC_BACKEND_URL || "http://localhost:8000";
@@ -25,6 +25,32 @@ type Nonprofit = {
   last_attempted_at: string | null;
 };
 
+type QueueItem = Nonprofit & {
+  cooling_down: boolean;
+  available_at: string | null;
+};
+
+type CallRecord = {
+  id: string;
+  nonprofit_id: string;
+  status: string;
+  outcome: string | null;
+};
+
+type TranscriptLine = {
+  role: "agent" | "contact";
+  text: string;
+};
+
+function hoursFromNow(value: string | null): string {
+  if (!value) return "soon";
+  const hours = Math.max(
+    1,
+    Math.ceil((new Date(value).getTime() - Date.now()) / 3_600_000)
+  );
+  return hours === 1 ? "in 1 hour" : `in ${hours} hours`;
+}
+
 function daysAgo(value: string | null): string {
   if (!value) return "Never";
   const days = Math.floor(
@@ -34,188 +60,325 @@ function daysAgo(value: string | null): string {
   return days === 1 ? "1 day ago" : `${days} days ago`;
 }
 
+function buildSimulatedTranscript(np: Nonprofit): TranscriptLine[] {
+  const contact = np.contact_name || "the team";
+  const needs =
+    np.needs.length > 0
+      ? np.needs
+          .map((n) => n.description || n.type || "support")
+          .join(", ")
+      : "no current needs";
+
+  return [
+    { role: "agent", text: `Hello, am I speaking with ${contact}?` },
+    { role: "contact", text: `Yes, this is ${contact}.` },
+    {
+      role: "agent",
+      text: `I'm calling to check that the details we have for ${np.name} are still correct.`,
+    },
+    {
+      role: "agent",
+      text: `Are you still located at ${np.location || "the current address"}?`,
+    },
+    { role: "contact", text: "Yes, that's right." },
+    {
+      role: "agent",
+      text: `Do you still receive donations during ${np.receiving_hours || "your usual hours"}?`,
+    },
+    { role: "contact", text: "Yes, those hours are still correct." },
+    {
+      role: "agent",
+      text: `Are your current needs still: ${needs}?`,
+    },
+    { role: "contact", text: "Yes, those are still our needs." },
+    {
+      role: "agent",
+      text: "Thank you. That is all I needed. Have a good day.",
+    },
+  ];
+}
+
 export default function DashboardPage() {
-  const [nonprofits, setNonprofits] = useState<Nonprofit[]>([]);
+  const [queue, setQueue] = useState<QueueItem[]>([]);
+  const [recent, setRecent] = useState<Nonprofit[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
-  const [staleOnly, setStaleOnly] = useState(false);
-  const [staleLoading, setStaleLoading] = useState(false);
 
-  const load = async (path: string) => {
+  const [callTarget, setCallTarget] = useState<Nonprofit | null>(null);
+  const [callRecord, setCallRecord] = useState<CallRecord | null>(null);
+  const [transcript, setTranscript] = useState<TranscriptLine[]>([]);
+  const [shownLines, setShownLines] = useState(0);
+  const [startingCall, setStartingCall] = useState(false);
+  const [endingCall, setEndingCall] = useState(false);
+  const transcriptEndRef = useRef<HTMLDivElement | null>(null);
+
+  const load = useCallback(async () => {
     setError(null);
     try {
-      const res = await fetch(`${BACKEND_URL}${path}`);
-      if (!res.ok) throw new Error(`Request failed (${res.status})`);
-      const data: Nonprofit[] = await res.json();
-      setNonprofits(data);
+      const [queueRes, recentRes] = await Promise.all([
+        fetch(`${BACKEND_URL}/api/nonprofits/stale`),
+        fetch(`${BACKEND_URL}/api/nonprofits/recent`),
+      ]);
+      if (!queueRes.ok) throw new Error(`Request failed (${queueRes.status})`);
+      if (!recentRes.ok) throw new Error(`Request failed (${recentRes.status})`);
+      setQueue(await queueRes.json());
+      setRecent(await recentRes.json());
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not load data");
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  useEffect(() => {
+    if (shownLines >= transcript.length) return;
+    const timer = setTimeout(() => setShownLines((n) => n + 1), 1200);
+    return () => clearTimeout(timer);
+  }, [shownLines, transcript.length]);
+
+  useEffect(() => {
+    transcriptEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [shownLines]);
+
+  const startCall = async (np: Nonprofit) => {
+    setStartingCall(true);
+    setError(null);
+    try {
+      const res = await fetch(`${BACKEND_URL}/api/calls`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ nonprofit_id: np.id }),
+      });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body.detail || `Request failed (${res.status})`);
+      }
+      const call: CallRecord = await res.json();
+      setCallTarget(np);
+      setCallRecord(call);
+      setTranscript(buildSimulatedTranscript(np));
+      setShownLines(0);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not start call");
+    } finally {
+      setStartingCall(false);
     }
   };
 
-  useEffect(() => {
-    let mounted = true;
-
-    const run = async () => {
-      try {
-        const res = await fetch(`${BACKEND_URL}/api/nonprofits`);
-        if (!res.ok) throw new Error(`Request failed (${res.status})`);
-        const data: Nonprofit[] = await res.json();
-        if (mounted) setNonprofits(data);
-      } catch (err) {
-        if (mounted) {
-          setError(err instanceof Error ? err.message : "Could not load data");
+  const endCall = async () => {
+    if (!callRecord) return;
+    setEndingCall(true);
+    setError(null);
+    try {
+      const res = await fetch(
+        `${BACKEND_URL}/api/calls/${callRecord.id}/end`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            outcome: "completed",
+            transcript: transcript.slice(0, shownLines),
+          }),
         }
-      } finally {
-        if (mounted) setLoading(false);
+      );
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body.detail || `Request failed (${res.status})`);
       }
-    };
-
-    run();
-    return () => {
-      mounted = false;
-    };
-  }, []);
-
-  const showStale = async () => {
-    setStaleLoading(true);
-    await load("/api/nonprofits/stale");
-    setStaleOnly(true);
-    setStaleLoading(false);
-  };
-
-  const showAll = async () => {
-    setStaleLoading(true);
-    await load("/api/nonprofits");
-    setStaleOnly(false);
-    setStaleLoading(false);
+      setCallTarget(null);
+      setCallRecord(null);
+      setTranscript([]);
+      setShownLines(0);
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not end call");
+    } finally {
+      setEndingCall(false);
+    }
   };
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900">
       <header className="border-b border-slate-200 bg-white">
-        <div className="max-w-7xl mx-auto px-6 py-5 flex items-center justify-between">
-          <div>
-            <h1 className="text-xl font-bold tracking-tight">
-              Nonprofit Verification Agent
-            </h1>
-            <p className="text-sm text-slate-500">
-              Stored profiles, most stale first
-            </p>
-          </div>
-          <div className="flex items-center gap-4">
-            <span className="text-sm text-slate-500">
-              {nonprofits.length} non-profits
-            </span>
-            <button
-              type="button"
-              onClick={staleOnly ? showAll : showStale}
-              disabled={staleLoading || loading}
-              className="rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-700 disabled:opacity-50"
-            >
-              {staleOnly ? "Show all" : "Find stale non-profits"}
-            </button>
-          </div>
+        <div className="max-w-6xl mx-auto px-6 py-5">
+          <h1 className="text-xl font-bold tracking-tight">
+            Nonprofit Verification Agent
+          </h1>
+          <p className="text-sm text-slate-500">
+            Call stale profiles and keep their data fresh
+          </p>
         </div>
       </header>
 
-      <main className="max-w-7xl mx-auto px-6 py-8">
-        {loading && <p className="text-slate-500">Loading non-profits...</p>}
-
-        {staleOnly && (
-          <p className="mb-4 text-sm text-slate-500">
-            Showing non-profits that need verification now (not checked in 90+
-            days and not called in the last 24 hours).
-          </p>
-        )}
-
+      <main className="max-w-6xl mx-auto px-6 py-8 space-y-10">
         {error && (
           <div className="rounded-lg border border-red-200 bg-red-50 text-red-700 px-4 py-3 text-sm">
-            Could not load non-profits: {error}. Check that the backend runs on{" "}
-            {BACKEND_URL}.
+            {error}. Check that the backend runs on {BACKEND_URL}.
           </div>
         )}
 
-        {!loading && !error && nonprofits.length === 0 && (
-          <p className="text-slate-500">No non-profits found.</p>
-        )}
+        {loading && <p className="text-slate-500">Loading non-profits...</p>}
 
-        {!loading && !error && nonprofits.length > 0 && (
-          <div className="space-y-4">
-            {nonprofits.map((np) => (
-              <article
-                key={np.id}
-                className="rounded-xl border border-slate-200 bg-white p-5"
-              >
-                <div className="flex flex-wrap items-start justify-between gap-3">
-                  <div>
-                    <h2 className="text-lg font-semibold">{np.name}</h2>
-                    <p className="text-sm text-slate-500">
-                      {np.contact_name || "No contact name"} · {np.phone}
-                    </p>
-                  </div>
-                  <div className="text-right text-sm">
-                    <p className="font-medium text-slate-700">
-                      Verified: {daysAgo(np.last_verified_at)}
-                    </p>
-                    <p className="text-slate-500">
-                      Last attempt: {daysAgo(np.last_attempted_at)}
-                    </p>
-                  </div>
-                </div>
+        {!loading && (
+          <>
+            <section>
+              <h2 className="text-lg font-semibold">Verification Queue</h2>
+              <p className="mb-4 text-sm text-slate-500">
+                Profiles not verified in 90 days or more, most stale first.
+              </p>
+              <div className="overflow-hidden rounded-xl border border-slate-200 bg-white">
+                <table className="w-full text-left text-sm">
+                  <thead className="bg-slate-100 text-slate-600">
+                    <tr>
+                      <th className="px-5 py-3 font-medium">Nonprofit</th>
+                      <th className="px-5 py-3 font-medium">Last verified</th>
+                      <th className="px-5 py-3 font-medium text-right">
+                        Action
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {queue.length === 0 && (
+                      <tr>
+                        <td colSpan={3} className="px-5 py-6 text-slate-500">
+                          No non-profits need a call now.
+                        </td>
+                      </tr>
+                    )}
+                    {queue.map((np) => (
+                      <tr key={np.id}>
+                        <td className="px-5 py-4">
+                          <p className="font-medium">{np.name}</p>
+                          <p className="text-xs text-slate-500">
+                            {np.contact_name || "No contact name"} · {np.phone}
+                          </p>
+                          {np.cooling_down && (
+                            <p className="mt-1 inline-block rounded bg-amber-100 px-2 py-0.5 text-xs font-medium text-amber-800">
+                              Cooling down · last attempt{" "}
+                              {daysAgo(np.last_attempted_at)}, available{" "}
+                              {hoursFromNow(np.available_at)}
+                            </p>
+                          )}
+                        </td>
+                        <td className="px-5 py-4 text-slate-600">
+                          {daysAgo(np.last_verified_at)}
+                        </td>
+                        <td className="px-5 py-4 text-right">
+                          <button
+                            type="button"
+                            onClick={() => startCall(np)}
+                            disabled={
+                              startingCall ||
+                              callRecord !== null ||
+                              np.cooling_down
+                            }
+                            className="rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-700 disabled:opacity-50"
+                          >
+                            {np.cooling_down ? "Cooling down" : "Start call"}
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </section>
 
-                <dl className="mt-4 grid gap-3 text-sm md:grid-cols-2">
-                  <div>
-                    <dt className="font-medium text-slate-500">Location</dt>
-                    <dd>{np.location || "-"}</dd>
-                  </div>
-                  <div>
-                    <dt className="font-medium text-slate-500">
-                      Operational status
-                    </dt>
-                    <dd>
-                      {np.operational_status === null
-                        ? "Unknown"
-                        : np.operational_status
-                          ? "Operational"
-                          : "Not operational"}
-                    </dd>
-                  </div>
-                  <div>
-                    <dt className="font-medium text-slate-500">
-                      Receiving hours
-                    </dt>
-                    <dd>{np.receiving_hours || "-"}</dd>
-                  </div>
-                  <div>
-                    <dt className="font-medium text-slate-500">
-                      Storage capacity
-                    </dt>
-                    <dd>{np.storage_capacity || "-"}</dd>
-                  </div>
-                  <div className="md:col-span-2">
-                    <dt className="font-medium text-slate-500">Needs</dt>
-                    <dd>
-                      {np.needs.length === 0 ? (
-                        "-"
-                      ) : (
-                        <ul className="list-disc pl-5 space-y-1">
-                          {np.needs.map((need, index) => (
-                            <li key={index}>
-                              {need.description || need.type || "Need"}
-                              {need.urgency ? ` (${need.urgency})` : ""}
-                            </li>
-                          ))}
-                        </ul>
-                      )}
-                    </dd>
-                  </div>
-                </dl>
-              </article>
-            ))}
-          </div>
+            <section>
+              <h2 className="text-lg font-semibold">Recently Verified</h2>
+              <p className="mb-4 text-sm text-slate-500">
+                Profiles verified within the last 90 days, newest first.
+              </p>
+              <div className="overflow-hidden rounded-xl border border-slate-200 bg-white">
+                <table className="w-full text-left text-sm">
+                  <thead className="bg-slate-100 text-slate-600">
+                    <tr>
+                      <th className="px-5 py-3 font-medium">Nonprofit</th>
+                      <th className="px-5 py-3 font-medium">Contact</th>
+                      <th className="px-5 py-3 font-medium">Last verified</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {recent.length === 0 && (
+                      <tr>
+                        <td colSpan={3} className="px-5 py-6 text-slate-500">
+                          No recently verified non-profits.
+                        </td>
+                      </tr>
+                    )}
+                    {recent.map((np) => (
+                      <tr key={np.id}>
+                        <td className="px-5 py-4 font-medium">{np.name}</td>
+                        <td className="px-5 py-4 text-slate-600">
+                          {np.contact_name || "-"}
+                        </td>
+                        <td className="px-5 py-4 text-slate-600">
+                          {daysAgo(np.last_verified_at)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          </>
         )}
       </main>
+
+      {callTarget && callRecord && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+          <div className="flex max-h-[85vh] w-full max-w-xl flex-col rounded-2xl bg-white shadow-xl">
+            <div className="border-b border-slate-200 px-6 py-4">
+              <h3 className="text-base font-semibold">
+                Simulated call: {callTarget.name}
+              </h3>
+              <p className="text-xs text-slate-500">
+                No real phone number is dialed. Dialing{" "}
+                {callTarget.phone} (simulation).
+              </p>
+            </div>
+
+            <div className="flex-1 space-y-3 overflow-y-auto px-6 py-4">
+              {transcript.slice(0, shownLines).map((line, index) => (
+                <div
+                  key={index}
+                  className={
+                    line.role === "agent"
+                      ? "ml-auto max-w-[85%] rounded-xl bg-slate-900 px-4 py-2 text-sm text-white"
+                      : "mr-auto max-w-[85%] rounded-xl bg-slate-100 px-4 py-2 text-sm text-slate-800"
+                  }
+                >
+                  <p className="mb-0.5 text-[10px] uppercase tracking-wide opacity-60">
+                    {line.role === "agent" ? "Agent" : callTarget.contact_name || "Contact"}
+                  </p>
+                  {line.text}
+                </div>
+              ))}
+              <div ref={transcriptEndRef} />
+            </div>
+
+            <div className="flex items-center justify-between border-t border-slate-200 px-6 py-4">
+              <p className="text-xs text-slate-500">
+                {shownLines < transcript.length
+                  ? "Conversation in progress..."
+                  : "Conversation finished."}
+              </p>
+              <button
+                type="button"
+                onClick={endCall}
+                disabled={endingCall || shownLines === 0}
+                className="rounded-lg bg-red-600 px-4 py-2 text-sm font-medium text-white hover:bg-red-500 disabled:opacity-50"
+              >
+                {endingCall ? "Ending..." : "End call"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

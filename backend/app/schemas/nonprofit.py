@@ -19,3 +19,10 @@ class NonprofitOut(BaseModel):
     receiving_hours: str | None
     last_verified_at: datetime | None
     last_attempted_at: datetime | None
+
+
+class VerificationQueueItem(NonprofitOut):
+    """A stale profile in the queue, even while its cooldown runs."""
+
+    cooling_down: bool
+    available_at: datetime | None
