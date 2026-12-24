@@ -22,7 +22,8 @@ class NonprofitOut(BaseModel):
 
 
 class VerificationQueueItem(NonprofitOut):
-    """A stale profile in the queue, even while its cooldown runs."""
+    """A stale profile with queue and cooldown state."""
 
-    cooling_down: bool
-    available_at: datetime | None
+    cooling_down: bool = False
+    available_at: datetime | None = None
+    in_queue: bool = False

@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import delete
 
 from app.core.database import SessionLocal
-from app.models import Call, Nonprofit, VerificationResult
+from app.models import Call, Nonprofit, VerificationQueue, VerificationResult
 
 NOW = datetime.now(timezone.utc)
 
@@ -142,6 +142,7 @@ def seed() -> None:
         # There is no real data yet in Phase 1, so a clean reset is safe.
         db.execute(delete(VerificationResult))
         db.execute(delete(Call))
+        db.execute(delete(VerificationQueue))
         db.execute(delete(Nonprofit))
 
         for item in SEED_NONPROFITS:

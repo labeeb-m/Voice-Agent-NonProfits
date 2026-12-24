@@ -25,3 +25,9 @@ class Nonprofit(Base):
     last_attempted_at = Column(DateTime(timezone=True), nullable=True, index=True)
 
     calls = relationship("Call", back_populates="nonprofit", cascade="all, delete-orphan")
+    queue_entry = relationship(
+        "VerificationQueue",
+        back_populates="nonprofit",
+        uselist=False,
+        cascade="all, delete-orphan",
+    )

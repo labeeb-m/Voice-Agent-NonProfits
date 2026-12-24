@@ -28,6 +28,7 @@ type Nonprofit = {
 type QueueItem = Nonprofit & {
   cooling_down: boolean;
   available_at: string | null;
+  in_queue: boolean;
 };
 
 type CallRecord = {
@@ -99,10 +100,15 @@ function buildSimulatedTranscript(np: Nonprofit): TranscriptLine[] {
 }
 
 export default function DashboardPage() {
+  const [allNonprofits, setAllNonprofits] = useState<Nonprofit[]>([]);
+  const [staleResults, setStaleResults] = useState<QueueItem[]>([]);
+  const [showStale, setShowStale] = useState(false);
   const [queue, setQueue] = useState<QueueItem[]>([]);
   const [recent, setRecent] = useState<Nonprofit[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [staleLoading, setStaleLoading] = useState(false);
+  const [addingId, setAddingId] = useState<string | null>(null);
 
   const [callTarget, setCallTarget] = useState<Nonprofit | null>(null);
   const [callRecord, setCallRecord] = useState<CallRecord | null>(null);
@@ -115,12 +121,15 @@ export default function DashboardPage() {
   const load = useCallback(async () => {
     setError(null);
     try {
-      const [queueRes, recentRes] = await Promise.all([
-        fetch(`${BACKEND_URL}/api/nonprofits/stale`),
+      const [allRes, queueRes, recentRes] = await Promise.all([
+        fetch(`${BACKEND_URL}/api/nonprofits`),
+        fetch(`${BACKEND_URL}/api/queue`),
         fetch(`${BACKEND_URL}/api/nonprofits/recent`),
       ]);
+      if (!allRes.ok) throw new Error(`Request failed (${allRes.status})`);
       if (!queueRes.ok) throw new Error(`Request failed (${queueRes.status})`);
       if (!recentRes.ok) throw new Error(`Request failed (${recentRes.status})`);
+      setAllNonprofits(await allRes.json());
       setQueue(await queueRes.json());
       setRecent(await recentRes.json());
     } catch (err) {
@@ -130,9 +139,62 @@ export default function DashboardPage() {
     }
   }, []);
 
+  const loadStale = useCallback(async () => {
+    const res = await fetch(`${BACKEND_URL}/api/nonprofits/stale`);
+    if (!res.ok) throw new Error(`Request failed (${res.status})`);
+    setStaleResults(await res.json());
+  }, []);
+
   useEffect(() => {
     load();
   }, [load]);
+
+  const findStale = async () => {
+    setStaleLoading(true);
+    setError(null);
+    try {
+      await loadStale();
+      setShowStale(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not find stale data");
+    } finally {
+      setStaleLoading(false);
+    }
+  };
+
+  const showAll = async () => {
+    setStaleLoading(true);
+    setError(null);
+    try {
+      await load();
+      setShowStale(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not load data");
+    } finally {
+      setStaleLoading(false);
+    }
+  };
+
+  const addToQueue = async (np: Nonprofit) => {
+    setAddingId(np.id);
+    setError(null);
+    try {
+      const res = await fetch(`${BACKEND_URL}/api/queue`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ nonprofit_id: np.id }),
+      });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body.detail || `Request failed (${res.status})`);
+      }
+      await Promise.all([loadStale(), load()]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not add to queue");
+    } finally {
+      setAddingId(null);
+    }
+  };
 
   useEffect(() => {
     if (shownLines >= transcript.length) return;
@@ -201,16 +263,32 @@ export default function DashboardPage() {
     }
   };
 
+  const profileRows = showStale ? staleResults : allNonprofits;
+
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900">
       <header className="border-b border-slate-200 bg-white">
-        <div className="max-w-6xl mx-auto px-6 py-5">
-          <h1 className="text-xl font-bold tracking-tight">
-            Nonprofit Verification Agent
-          </h1>
-          <p className="text-sm text-slate-500">
-            Call stale profiles and keep their data fresh
-          </p>
+        <div className="max-w-6xl mx-auto px-6 py-5 flex items-center justify-between gap-4">
+          <div>
+            <h1 className="text-xl font-bold tracking-tight">
+              Nonprofit Verification Agent
+            </h1>
+            <p className="text-sm text-slate-500">
+              Call stale profiles and keep their data fresh
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={showStale ? showAll : findStale}
+            disabled={staleLoading || loading}
+            className="rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-700 disabled:opacity-50"
+          >
+            {staleLoading
+              ? "Checking..."
+              : showStale
+                ? "Show all non-profits"
+                : "Find stale non-profits"}
+          </button>
         </div>
       </header>
 
@@ -226,9 +304,85 @@ export default function DashboardPage() {
         {!loading && (
           <>
             <section>
+              <h2 className="text-lg font-semibold">
+                {showStale ? "Stale Non-Profits" : "All Non-Profits"}
+              </h2>
+              <p className="mb-4 text-sm text-slate-500">
+                {showStale
+                  ? "Profiles the algorithm flagged as stale (not verified in 90 days or more). Add them to the queue to call them."
+                  : "Every stored profile, most stale first."}
+              </p>
+              <div className="overflow-hidden rounded-xl border border-slate-200 bg-white">
+                <table className="w-full text-left text-sm">
+                  <thead className="bg-slate-100 text-slate-600">
+                    <tr>
+                      <th className="px-5 py-3 font-medium">Nonprofit</th>
+                      <th className="px-5 py-3 font-medium">Contact</th>
+                      <th className="px-5 py-3 font-medium">Last verified</th>
+                      {showStale && (
+                        <th className="px-5 py-3 font-medium text-right">
+                          Action
+                        </th>
+                      )}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {profileRows.length === 0 && (
+                      <tr>
+                        <td
+                          colSpan={showStale ? 4 : 3}
+                          className="px-5 py-6 text-slate-500"
+                        >
+                          {showStale
+                            ? "No stale non-profits found."
+                            : "No non-profits found."}
+                        </td>
+                      </tr>
+                    )}
+                    {profileRows.map((np) => (
+                      <tr key={np.id}>
+                        <td className="px-5 py-4">
+                          <p className="font-medium">{np.name}</p>
+                          <p className="text-xs text-slate-500">
+                            {np.phone}
+                          </p>
+                        </td>
+                        <td className="px-5 py-4 text-slate-600">
+                          {np.contact_name || "-"}
+                        </td>
+                        <td className="px-5 py-4 text-slate-600">
+                          {daysAgo(np.last_verified_at)}
+                        </td>
+                        {showStale && (
+                          <td className="px-5 py-4 text-right">
+                            <button
+                              type="button"
+                              onClick={() => addToQueue(np)}
+                              disabled={
+                                (np as QueueItem).in_queue ||
+                                addingId === np.id
+                              }
+                              className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-800 hover:bg-slate-100 disabled:opacity-50"
+                            >
+                              {(np as QueueItem).in_queue
+                                ? "In queue"
+                                : addingId === np.id
+                                  ? "Adding..."
+                                  : "Add to verification queue"}
+                            </button>
+                          </td>
+                        )}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+
+            <section>
               <h2 className="text-lg font-semibold">Verification Queue</h2>
               <p className="mb-4 text-sm text-slate-500">
-                Profiles not verified in 90 days or more, most stale first.
+                Profiles you added for a verification call.
               </p>
               <div className="overflow-hidden rounded-xl border border-slate-200 bg-white">
                 <table className="w-full text-left text-sm">
@@ -245,7 +399,8 @@ export default function DashboardPage() {
                     {queue.length === 0 && (
                       <tr>
                         <td colSpan={3} className="px-5 py-6 text-slate-500">
-                          No non-profits need a call now.
+                          The queue is empty. Run the algorithm and add stale
+                          non-profits to it.
                         </td>
                       </tr>
                     )}
@@ -353,7 +508,9 @@ export default function DashboardPage() {
                   }
                 >
                   <p className="mb-0.5 text-[10px] uppercase tracking-wide opacity-60">
-                    {line.role === "agent" ? "Agent" : callTarget.contact_name || "Contact"}
+                    {line.role === "agent"
+                      ? "Agent"
+                      : callTarget.contact_name || "Contact"}
                   </p>
                   {line.text}
                 </div>

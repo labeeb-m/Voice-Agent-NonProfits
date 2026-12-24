@@ -1,17 +1,14 @@
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.models import Nonprofit
+from app.models import Nonprofit, VerificationQueue
 from app.schemas.nonprofit import NonprofitOut, VerificationQueueItem
-from app.services.staleness import (
-    COOLDOWN_HOURS,
-    get_recent_nonprofits,
-    get_stale_nonprofits,
-    is_cooling_down,
-)
+from app.services.staleness import get_recent_nonprofits, get_stale_nonprofits
+
+from app.api.routes.queue import to_queue_item
 
 router = APIRouter(prefix="/api/nonprofits", tags=["nonprofits"])
 
@@ -28,24 +25,15 @@ def list_nonprofits(db: Session = Depends(get_db)):
 
 @router.get("/stale", response_model=list[VerificationQueueItem])
 def list_stale_nonprofits(db: Session = Depends(get_db)):
-    """Return stale non-profits, including rows that are cooling down."""
+    """Return non-profits flagged stale by the detection rule."""
     now = datetime.now(timezone.utc)
-    items = []
-    for nonprofit in get_stale_nonprofits(db, now):
-        cooling_down = is_cooling_down(nonprofit, now)
-        available_at = (
-            nonprofit.last_attempted_at + timedelta(hours=COOLDOWN_HOURS)
-            if cooling_down and nonprofit.last_attempted_at
-            else None
-        )
-        items.append(
-            VerificationQueueItem(
-                **NonprofitOut.model_validate(nonprofit).model_dump(),
-                cooling_down=cooling_down,
-                available_at=available_at,
-            )
-        )
-    return items
+    queued_ids = {
+        row[0] for row in db.query(VerificationQueue.nonprofit_id).all()
+    }
+    return [
+        to_queue_item(nonprofit, now, nonprofit.id in queued_ids)
+        for nonprofit in get_stale_nonprofits(db, now)
+    ]
 
 
 @router.get("/recent", response_model=list[NonprofitOut])
