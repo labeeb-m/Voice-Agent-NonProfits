@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { encodeWav } from "@/lib/voice";
 
 const BACKEND_URL =
   process.env.NEXT_PUBLIC_BACKEND_URL || "http://localhost:8000";
@@ -111,6 +112,28 @@ export default function DashboardPage() {
   const [endingCall, setEndingCall] = useState(false);
   const transcriptEndRef = useRef<HTMLDivElement | null>(null);
 
+  const [voiceOn, setVoiceOn] = useState(false);
+  const [recording, setRecording] = useState(false);
+  const [transcribing, setTranscribing] = useState(false);
+  const [speaking, setSpeaking] = useState(false);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const audioUrlRef = useRef<string | null>(null);
+  const speechTokenRef = useRef(0);
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const chunksRef = useRef<Blob[]>([]);
+  const discardRecordingRef = useRef(false);
+
+  useEffect(() => {
+    return () => {
+      speechTokenRef.current += 1;
+      audioRef.current?.pause();
+      audioRef.current = null;
+      if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
+      streamRef.current?.getTracks().forEach((track) => track.stop());
+    };
+  }, []);
+
   const load = useCallback(async () => {
     setError(null);
     try {
@@ -193,6 +216,62 @@ export default function DashboardPage() {
     transcriptEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [transcript.length, sendingMessage]);
 
+  const stopSpeaking = () => {
+    speechTokenRef.current += 1;
+    const audio = audioRef.current;
+    if (audio) {
+      audio.onended = null;
+      audio.onerror = null;
+      audio.pause();
+      audioRef.current = null;
+    }
+    if (audioUrlRef.current) {
+      URL.revokeObjectURL(audioUrlRef.current);
+      audioUrlRef.current = null;
+    }
+    setSpeaking(false);
+  };
+
+  const speakReply = async (text: string) => {
+    stopSpeaking();
+    const token = speechTokenRef.current;
+    setSpeaking(true);
+    try {
+      const res = await fetch(`${BACKEND_URL}/api/voice/speak`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text }),
+      });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body.detail || `Request failed (${res.status})`);
+      }
+      const blob = await res.blob();
+      if (token !== speechTokenRef.current) return;
+      const url = URL.createObjectURL(blob);
+      audioUrlRef.current = url;
+      const audio = new Audio(url);
+      audioRef.current = audio;
+      audio.onended = () => {
+        if (token === speechTokenRef.current) stopSpeaking();
+      };
+      audio.onerror = () => {
+        if (token === speechTokenRef.current) {
+          stopSpeaking();
+          setError("Could not play the agent audio.");
+        }
+      };
+      await audio.play();
+    } catch (err) {
+      if (token === speechTokenRef.current) {
+        stopSpeaking();
+        setError(
+          err instanceof Error ? err.message : "Could not play the agent reply."
+        );
+      }
+    }
+  };
+
   const startCall = async (np: Nonprofit) => {
     setStartingCall(true);
     setError(null);
@@ -212,6 +291,10 @@ export default function DashboardPage() {
       setTranscript(call.transcript || []);
       setAgentState(call.agent_state);
       setContactMessage("");
+      if (voiceOn && call.transcript?.length) {
+        const opening = call.transcript[call.transcript.length - 1];
+        if (opening.role === "agent") void speakReply(opening.text);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not start call");
     } finally {
@@ -219,9 +302,9 @@ export default function DashboardPage() {
     }
   };
 
-  const sendMessage = async (event: React.FormEvent) => {
-    event.preventDefault();
-    if (!callRecord || !contactMessage.trim() || sendingMessage) return;
+  const submitContactText = async (rawText: string) => {
+    const text = rawText.trim();
+    if (!callRecord || !text || sendingMessage) return;
     setSendingMessage(true);
     setError(null);
     try {
@@ -230,7 +313,7 @@ export default function DashboardPage() {
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ message: contactMessage.trim() }),
+          body: JSON.stringify({ message: text }),
         }
       );
       if (!res.ok) {
@@ -240,13 +323,18 @@ export default function DashboardPage() {
       const data: MessageResponse = await res.json();
       setTranscript(data.transcript);
       setAgentState(data.state);
-      setCallRecord({
-        ...callRecord,
-        transcript: data.transcript,
-        status: data.call_ended ? "ended" : callRecord.status,
-        outcome: data.call_ended ? data.outcome : callRecord.outcome,
-      });
+      setCallRecord((current) =>
+        current
+          ? {
+              ...current,
+              transcript: data.transcript,
+              status: data.call_ended ? "ended" : current.status,
+              outcome: data.call_ended ? data.outcome : current.outcome,
+            }
+          : current
+      );
       setContactMessage("");
+      if (voiceOn && data.reply) void speakReply(data.reply);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not send message");
     } finally {
@@ -254,8 +342,121 @@ export default function DashboardPage() {
     }
   };
 
+  const sendMessage = async (event: React.FormEvent) => {
+    event.preventDefault();
+    await submitContactText(contactMessage);
+  };
+
+  const cancelRecording = () => {
+    if (recorderRef.current && recorderRef.current.state !== "inactive") {
+      discardRecordingRef.current = true;
+      recorderRef.current.stop();
+    }
+    streamRef.current?.getTracks().forEach((track) => track.stop());
+    streamRef.current = null;
+  };
+
+  const handleVoiceRecording = async (blob: Blob) => {
+    setTranscribing(true);
+    setError(null);
+    try {
+      const wav = await encodeWav(blob);
+      const form = new FormData();
+      form.append("file", wav, "speech.wav");
+      const res = await fetch(`${BACKEND_URL}/api/voice/transcribe`, {
+        method: "POST",
+        body: form,
+      });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body.detail || `Request failed (${res.status})`);
+      }
+      const data: { text: string } = await res.json();
+      const text = (data.text || "").trim();
+      if (!text) {
+        setError("No speech was detected. Try again.");
+        return;
+      }
+      setContactMessage(text);
+      await submitContactText(text);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Could not transcribe the audio."
+      );
+    } finally {
+      setTranscribing(false);
+    }
+  };
+
+  const toggleRecording = async () => {
+    if (recording) {
+      recorderRef.current?.stop();
+      return;
+    }
+    if (!voiceOn || !callRecord || sendingMessage || transcribing) return;
+    stopSpeaking();
+    setError(null);
+    try {
+      if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+        throw new Error("Voice input is not supported in this browser.");
+      }
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      streamRef.current = stream;
+      const options: MediaRecorderOptions = MediaRecorder.isTypeSupported(
+        "audio/webm"
+      )
+        ? { mimeType: "audio/webm" }
+        : {};
+      const recorder = new MediaRecorder(stream, options);
+      chunksRef.current = [];
+      discardRecordingRef.current = false;
+      recorder.ondataavailable = (event) => {
+        if (event.data.size > 0) chunksRef.current.push(event.data);
+      };
+      recorder.onstop = () => {
+        setRecording(false);
+        stream.getTracks().forEach((track) => track.stop());
+        streamRef.current = null;
+        recorderRef.current = null;
+        const blob = new Blob(chunksRef.current, {
+          type: recorder.mimeType || "audio/webm",
+        });
+        chunksRef.current = [];
+        if (discardRecordingRef.current) {
+          discardRecordingRef.current = false;
+          return;
+        }
+        if (blob.size > 0) void handleVoiceRecording(blob);
+      };
+      recorderRef.current = recorder;
+      recorder.start();
+      setRecording(true);
+    } catch (err) {
+      streamRef.current?.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
+      const name = err instanceof DOMException ? err.name : "";
+      setError(
+        name === "NotAllowedError" || name === "SecurityError"
+          ? "Microphone access was blocked. Allow the microphone in the browser and try again."
+          : err instanceof Error
+            ? err.message
+            : "Could not use the microphone."
+      );
+    }
+  };
+
+  const toggleVoice = () => {
+    if (voiceOn) {
+      stopSpeaking();
+      cancelRecording();
+    }
+    setVoiceOn(!voiceOn);
+  };
+
   const endCall = async () => {
     if (!callRecord) return;
+    cancelRecording();
+    stopSpeaking();
     setEndingCall(true);
     setError(null);
     try {
@@ -288,6 +489,8 @@ export default function DashboardPage() {
   };
 
   const closeEndedCall = async () => {
+    cancelRecording();
+    stopSpeaking();
     setCallTarget(null);
     setCallRecord(null);
     setTranscript([]);
@@ -297,6 +500,7 @@ export default function DashboardPage() {
   };
 
   const callEnded = callRecord !== null && callRecord.status !== "in_progress";
+  const callSuccessful = callRecord?.outcome === "completed";
   const profileRows = showStale ? staleResults : allNonprofits;
 
   return (
@@ -521,14 +725,31 @@ export default function DashboardPage() {
       {callTarget && callRecord && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
           <div className="flex max-h-[88vh] w-full max-w-2xl flex-col rounded-2xl bg-white shadow-xl">
-            <div className="border-b border-slate-200 px-6 py-4">
-              <h3 className="text-base font-semibold">
-                Agent call: {callTarget.name}
-              </h3>
-              <p className="text-xs text-slate-500">
-                Text conversation with the AI agent. No real phone number is
-                dialed.
-              </p>
+            <div className="flex items-start justify-between gap-4 border-b border-slate-200 px-6 py-4">
+              <div>
+                <h3 className="text-base font-semibold">
+                  Agent call: {callTarget.name}
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Text or voice conversation with the AI agent. No real phone
+                  number is dialed.
+                </p>
+              </div>
+              {!callEnded && (
+                <button
+                  type="button"
+                  onClick={toggleVoice}
+                  disabled={recording || transcribing}
+                  aria-pressed={voiceOn}
+                  className={`shrink-0 rounded-lg border px-3 py-1.5 text-xs font-medium disabled:opacity-50 ${
+                    voiceOn
+                      ? "border-slate-900 bg-slate-900 text-white hover:bg-slate-700"
+                      : "border-slate-300 bg-white text-slate-700 hover:bg-slate-100"
+                  }`}
+                >
+                  {voiceOn ? "Voice: on" : "Voice: off"}
+                </button>
+              )}
             </div>
 
             {agentState && (
@@ -589,15 +810,44 @@ export default function DashboardPage() {
                   Agent is thinking...
                 </p>
               )}
+              {recording && (
+                <p className="mr-auto text-xs text-amber-700">
+                  Listening... Click "Stop &amp; send" when you finish.
+                </p>
+              )}
+              {transcribing && (
+                <p className="mr-auto text-xs text-slate-400">
+                  Transcribing...
+                </p>
+              )}
+              {speaking && (
+                <p className="ml-auto text-xs text-slate-400">
+                  Agent is speaking...
+                </p>
+              )}
               <div ref={transcriptEndRef} />
             </div>
 
             {callEnded ? (
-              <div className="flex items-center justify-between gap-3 border-t border-emerald-200 bg-emerald-50 px-6 py-3">
-                <p className="text-xs font-medium text-emerald-800">
+              <div
+                className={`flex items-center justify-between gap-3 border-t px-6 py-3 ${
+                  callSuccessful
+                    ? "border-emerald-200 bg-emerald-50"
+                    : "border-amber-200 bg-amber-50"
+                }`}
+              >
+                <p
+                  className={`text-xs font-medium ${
+                    callSuccessful ? "text-emerald-800" : "text-amber-800"
+                  }`}
+                >
                   Call ended
                   {callRecord.outcome ? ` · outcome: ${callRecord.outcome}` : ""}
-                  . The transcript and verification result are saved.
+                  .{" "}
+                  {callSuccessful
+                    ? "The verification completed."
+                    : "This was not a successful verification."}{" "}
+                  The transcript and verification result are saved.
                 </p>
                 <button
                   type="button"
@@ -624,13 +874,30 @@ export default function DashboardPage() {
                     value={contactMessage}
                     onChange={(event) => setContactMessage(event.target.value)}
                     placeholder="Type the contact's reply..."
-                    disabled={sendingMessage || endingCall}
+                    disabled={sendingMessage || endingCall || recording}
                     className="flex-1 rounded-lg border border-slate-300 px-3 py-2 text-sm outline-none focus:border-slate-500 disabled:opacity-50"
                   />
+                  {voiceOn && (
+                    <button
+                      type="button"
+                      onClick={() => void toggleRecording()}
+                      disabled={sendingMessage || endingCall || transcribing}
+                      className={`rounded-lg px-4 py-2 text-sm font-medium text-white disabled:opacity-50 ${
+                        recording
+                          ? "bg-amber-600 hover:bg-amber-500"
+                          : "bg-slate-700 hover:bg-slate-600"
+                      }`}
+                    >
+                      {recording ? "Stop & send" : "Speak"}
+                    </button>
+                  )}
                   <button
                     type="submit"
                     disabled={
-                      sendingMessage || endingCall || !contactMessage.trim()
+                      sendingMessage ||
+                      endingCall ||
+                      recording ||
+                      !contactMessage.trim()
                     }
                     className="rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-700 disabled:opacity-50"
                   >

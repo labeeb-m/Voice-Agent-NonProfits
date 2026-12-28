@@ -31,7 +31,7 @@ class ModelResponse:
     content: types.Content | None
 
 
-def _get_client() -> genai.Client:
+def get_client() -> genai.Client:
     global _client
     if not GEMINI_API_KEY:
         raise RuntimeError("OPENROUTER_API_KEY is not set")
@@ -46,7 +46,7 @@ def _generate(
 ) -> types.GenerateContentResponse:
     for attempt in range(2):
         try:
-            return _get_client().models.generate_content(
+            return get_client().models.generate_content(
                 model=MODEL_ID,
                 contents=contents,
                 config=config,
