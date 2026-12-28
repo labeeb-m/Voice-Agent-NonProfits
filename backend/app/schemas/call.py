@@ -16,6 +16,19 @@ class CallEnd(BaseModel):
     transcript: list[dict[str, Any]] = Field(default_factory=list)
 
 
+class CallMessageIn(BaseModel):
+    message: str = Field(min_length=1, max_length=4000)
+
+
+class CallMessageOut(BaseModel):
+    reply: str
+    state: dict[str, Any]
+    complete: bool
+    transcript: list[Any]
+    call_ended: bool = False
+    outcome: CallOutcome | None = None
+
+
 class CallOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -26,3 +39,4 @@ class CallOut(BaseModel):
     status: CallStatus
     outcome: CallOutcome | None
     transcript: list[Any]
+    agent_state: dict[str, Any] | None = None

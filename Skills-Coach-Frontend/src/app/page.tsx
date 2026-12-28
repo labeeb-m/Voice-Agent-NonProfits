@@ -31,16 +31,45 @@ type QueueItem = Nonprofit & {
   in_queue: boolean;
 };
 
+type FieldStatus = "unconfirmed" | "confirmed" | "unknown";
+
+type AgentState = {
+  checklist: Record<string, boolean>;
+  field_status: Record<string, FieldStatus>;
+  collected_data: Record<string, unknown>;
+  complete: boolean;
+};
+
 type CallRecord = {
   id: string;
   nonprofit_id: string;
   status: string;
+  outcome: string | null;
+  transcript: TranscriptLine[];
+  agent_state: AgentState | null;
+};
+
+type MessageResponse = {
+  reply: string;
+  state: AgentState;
+  complete: boolean;
+  transcript: TranscriptLine[];
+  call_ended: boolean;
   outcome: string | null;
 };
 
 type TranscriptLine = {
   role: "agent" | "contact";
   text: string;
+};
+
+const CHECKLIST_LABELS: Record<string, string> = {
+  contact_verified: "Contact verified",
+  operational_status: "Operational status",
+  location: "Location",
+  needs: "Needs",
+  storage_capacity: "Storage capacity",
+  receiving_hours: "Receiving hours",
 };
 
 function hoursFromNow(value: string | null): string {
@@ -61,44 +90,6 @@ function daysAgo(value: string | null): string {
   return days === 1 ? "1 day ago" : `${days} days ago`;
 }
 
-function buildSimulatedTranscript(np: Nonprofit): TranscriptLine[] {
-  const contact = np.contact_name || "the team";
-  const needs =
-    np.needs.length > 0
-      ? np.needs
-          .map((n) => n.description || n.type || "support")
-          .join(", ")
-      : "no current needs";
-
-  return [
-    { role: "agent", text: `Hello, am I speaking with ${contact}?` },
-    { role: "contact", text: `Yes, this is ${contact}.` },
-    {
-      role: "agent",
-      text: `I'm calling to check that the details we have for ${np.name} are still correct.`,
-    },
-    {
-      role: "agent",
-      text: `Are you still located at ${np.location || "the current address"}?`,
-    },
-    { role: "contact", text: "Yes, that's right." },
-    {
-      role: "agent",
-      text: `Do you still receive donations during ${np.receiving_hours || "your usual hours"}?`,
-    },
-    { role: "contact", text: "Yes, those hours are still correct." },
-    {
-      role: "agent",
-      text: `Are your current needs still: ${needs}?`,
-    },
-    { role: "contact", text: "Yes, those are still our needs." },
-    {
-      role: "agent",
-      text: "Thank you. That is all I needed. Have a good day.",
-    },
-  ];
-}
-
 export default function DashboardPage() {
   const [allNonprofits, setAllNonprofits] = useState<Nonprofit[]>([]);
   const [staleResults, setStaleResults] = useState<QueueItem[]>([]);
@@ -113,8 +104,10 @@ export default function DashboardPage() {
   const [callTarget, setCallTarget] = useState<Nonprofit | null>(null);
   const [callRecord, setCallRecord] = useState<CallRecord | null>(null);
   const [transcript, setTranscript] = useState<TranscriptLine[]>([]);
-  const [shownLines, setShownLines] = useState(0);
+  const [agentState, setAgentState] = useState<AgentState | null>(null);
+  const [contactMessage, setContactMessage] = useState("");
   const [startingCall, setStartingCall] = useState(false);
+  const [sendingMessage, setSendingMessage] = useState(false);
   const [endingCall, setEndingCall] = useState(false);
   const transcriptEndRef = useRef<HTMLDivElement | null>(null);
 
@@ -197,14 +190,8 @@ export default function DashboardPage() {
   };
 
   useEffect(() => {
-    if (shownLines >= transcript.length) return;
-    const timer = setTimeout(() => setShownLines((n) => n + 1), 1200);
-    return () => clearTimeout(timer);
-  }, [shownLines, transcript.length]);
-
-  useEffect(() => {
     transcriptEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [shownLines]);
+  }, [transcript.length, sendingMessage]);
 
   const startCall = async (np: Nonprofit) => {
     setStartingCall(true);
@@ -222,12 +209,48 @@ export default function DashboardPage() {
       const call: CallRecord = await res.json();
       setCallTarget(np);
       setCallRecord(call);
-      setTranscript(buildSimulatedTranscript(np));
-      setShownLines(0);
+      setTranscript(call.transcript || []);
+      setAgentState(call.agent_state);
+      setContactMessage("");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not start call");
     } finally {
       setStartingCall(false);
+    }
+  };
+
+  const sendMessage = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!callRecord || !contactMessage.trim() || sendingMessage) return;
+    setSendingMessage(true);
+    setError(null);
+    try {
+      const res = await fetch(
+        `${BACKEND_URL}/api/calls/${callRecord.id}/messages`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ message: contactMessage.trim() }),
+        }
+      );
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body.detail || `Request failed (${res.status})`);
+      }
+      const data: MessageResponse = await res.json();
+      setTranscript(data.transcript);
+      setAgentState(data.state);
+      setCallRecord({
+        ...callRecord,
+        transcript: data.transcript,
+        status: data.call_ended ? "ended" : callRecord.status,
+        outcome: data.call_ended ? data.outcome : callRecord.outcome,
+      });
+      setContactMessage("");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not send message");
+    } finally {
+      setSendingMessage(false);
     }
   };
 
@@ -243,7 +266,7 @@ export default function DashboardPage() {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             outcome: "completed",
-            transcript: transcript.slice(0, shownLines),
+            transcript,
           }),
         }
       );
@@ -254,7 +277,8 @@ export default function DashboardPage() {
       setCallTarget(null);
       setCallRecord(null);
       setTranscript([]);
-      setShownLines(0);
+      setAgentState(null);
+      setContactMessage("");
       await load();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not end call");
@@ -263,6 +287,16 @@ export default function DashboardPage() {
     }
   };
 
+  const closeEndedCall = async () => {
+    setCallTarget(null);
+    setCallRecord(null);
+    setTranscript([]);
+    setAgentState(null);
+    setContactMessage("");
+    await load();
+  };
+
+  const callEnded = callRecord !== null && callRecord.status !== "in_progress";
   const profileRows = showStale ? staleResults : allNonprofits;
 
   return (
@@ -486,19 +520,54 @@ export default function DashboardPage() {
 
       {callTarget && callRecord && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
-          <div className="flex max-h-[85vh] w-full max-w-xl flex-col rounded-2xl bg-white shadow-xl">
+          <div className="flex max-h-[88vh] w-full max-w-2xl flex-col rounded-2xl bg-white shadow-xl">
             <div className="border-b border-slate-200 px-6 py-4">
               <h3 className="text-base font-semibold">
-                Simulated call: {callTarget.name}
+                Agent call: {callTarget.name}
               </h3>
               <p className="text-xs text-slate-500">
-                No real phone number is dialed. Dialing{" "}
-                {callTarget.phone} (simulation).
+                Text conversation with the AI agent. No real phone number is
+                dialed.
               </p>
             </div>
 
+            {agentState && (
+              <div className="border-b border-slate-200 bg-slate-50 px-6 py-3">
+                <p className="mb-2 text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                  Verification checklist
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  {Object.entries(CHECKLIST_LABELS).map(([field, label]) => {
+                    const status =
+                      agentState.field_status[field] || "unconfirmed";
+                    const color =
+                      status === "confirmed"
+                        ? "bg-green-100 text-green-800"
+                        : status === "unknown"
+                          ? "bg-slate-200 text-slate-700"
+                          : "bg-amber-100 text-amber-800";
+                    return (
+                      <span
+                        key={field}
+                        className={`rounded px-2 py-0.5 text-xs font-medium ${color}`}
+                        title={
+                          status === "confirmed"
+                            ? "Confirmed"
+                            : status === "unknown"
+                              ? "Unknown"
+                              : "Not answered yet"
+                        }
+                      >
+                        {label}: {status}
+                      </span>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
             <div className="flex-1 space-y-3 overflow-y-auto px-6 py-4">
-              {transcript.slice(0, shownLines).map((line, index) => (
+              {transcript.map((line, index) => (
                 <div
                   key={index}
                   className={
@@ -515,24 +584,71 @@ export default function DashboardPage() {
                   {line.text}
                 </div>
               ))}
+              {sendingMessage && (
+                <p className="mr-auto text-xs text-slate-400">
+                  Agent is thinking...
+                </p>
+              )}
               <div ref={transcriptEndRef} />
             </div>
 
-            <div className="flex items-center justify-between border-t border-slate-200 px-6 py-4">
-              <p className="text-xs text-slate-500">
-                {shownLines < transcript.length
-                  ? "Conversation in progress..."
-                  : "Conversation finished."}
-              </p>
-              <button
-                type="button"
-                onClick={endCall}
-                disabled={endingCall || shownLines === 0}
-                className="rounded-lg bg-red-600 px-4 py-2 text-sm font-medium text-white hover:bg-red-500 disabled:opacity-50"
-              >
-                {endingCall ? "Ending..." : "End call"}
-              </button>
-            </div>
+            {callEnded ? (
+              <div className="flex items-center justify-between gap-3 border-t border-emerald-200 bg-emerald-50 px-6 py-3">
+                <p className="text-xs font-medium text-emerald-800">
+                  Call ended
+                  {callRecord.outcome ? ` · outcome: ${callRecord.outcome}` : ""}
+                  . The transcript and verification result are saved.
+                </p>
+                <button
+                  type="button"
+                  onClick={closeEndedCall}
+                  className="rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-700"
+                >
+                  Close
+                </button>
+              </div>
+            ) : (
+              <>
+                {agentState?.complete && (
+                  <p className="border-t border-green-200 bg-green-50 px-6 py-2 text-xs font-medium text-green-800">
+                    All fields are resolved. The agent can end the call.
+                  </p>
+                )}
+
+                <form
+                  onSubmit={sendMessage}
+                  className="flex items-center gap-2 border-t border-slate-200 px-6 py-4"
+                >
+                  <input
+                    type="text"
+                    value={contactMessage}
+                    onChange={(event) => setContactMessage(event.target.value)}
+                    placeholder="Type the contact's reply..."
+                    disabled={sendingMessage || endingCall}
+                    className="flex-1 rounded-lg border border-slate-300 px-3 py-2 text-sm outline-none focus:border-slate-500 disabled:opacity-50"
+                  />
+                  <button
+                    type="submit"
+                    disabled={
+                      sendingMessage || endingCall || !contactMessage.trim()
+                    }
+                    className="rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-700 disabled:opacity-50"
+                  >
+                    {sendingMessage ? "Sending..." : "Send"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={endCall}
+                    disabled={
+                      endingCall || sendingMessage || transcript.length === 0
+                    }
+                    className="rounded-lg bg-red-600 px-4 py-2 text-sm font-medium text-white hover:bg-red-500 disabled:opacity-50"
+                  >
+                    {endingCall ? "Ending..." : "End call"}
+                  </button>
+                </form>
+              </>
+            )}
           </div>
         </div>
       )}
