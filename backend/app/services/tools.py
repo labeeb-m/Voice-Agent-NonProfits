@@ -19,6 +19,7 @@ class EndCallArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     outcome: CallOutcome
+    callback_details: str | None = None
 
 
 def upsert_verification_result(db: Session, call: Call) -> VerificationResult | None:
@@ -37,6 +38,8 @@ def upsert_verification_result(db: Session, call: Call) -> VerificationResult | 
     result.collected_data = shaped["collected_data"]
     result.field_evidence = shaped["field_evidence"]
     result.confidence = shaped["confidence"]
+    result.outcome = call.outcome.value if call.outcome else None
+    result.successful = agent.is_successful(call.agent_state, call.outcome)
     db.flush()
     return result
 
@@ -116,20 +119,65 @@ class VerificationToolbox:
         _check_field_values(new_state)
         self.call.agent_state = new_state
         upsert_verification_result(self.db, self.call)
+        terminal_reason = new_state.get("terminal_reason")
+        if terminal_reason == "permanently_closed":
+            note = (
+                "Saved to verification results. The permanent closure is recorded "
+                "as a high-impact finding for Stock's team to review. The stored "
+                "non-profit profile was not changed. Remaining questions are not "
+                "needed. End the call with outcome 'completed'."
+            )
+        else:
+            note = (
+                "Saved to verification results. "
+                "The stored non-profit profile was not changed."
+            )
         return {
             "saved": True,
             "complete": new_state["complete"],
             "field_status": new_state["field_status"],
             "collected_data": new_state["collected_data"],
-            "note": (
-                "Saved to verification results. "
-                "The stored non-profit profile was not changed."
-            ),
+            "terminal_reason": terminal_reason,
+            "high_impact_findings": new_state.get("high_impact_findings", []),
+            "note": note,
         }
 
     def end_verification_call(self, args: dict[str, Any]) -> dict[str, Any]:
         self._require_in_progress("end the call")
         end_args = EndCallArgs.model_validate(args)
+        state = self.call.agent_state or agent.initial_state()
+
+        if end_args.outcome == CallOutcome.completed:
+            if not state.get("checklist", {}).get("contact_verified"):
+                raise ValueError(
+                    "You cannot end with outcome 'completed' before you verify "
+                    "the contact. Use the right outcome: wrong_person, refused, "
+                    "voicemail, callback_requested, or failed."
+                )
+            if not state.get("complete") and not (
+                state.get("terminal_reason") == "permanently_closed"
+            ):
+                raise ValueError(
+                    "You cannot end with outcome 'completed' until every field "
+                    "is resolved as confirmed or unknown, or the contact confirms "
+                    "a permanent closure with permanently_closed true. Ask the "
+                    "remaining questions, or save 'unknown' for fields the contact "
+                    "cannot answer."
+                )
+
+        if end_args.outcome in agent.UNSUCCESSFUL_OUTCOMES:
+            # A wrong person, refusal, voicemail, or failed call must not leave
+            # verified data behind.
+            state = agent.initial_state()
+        elif end_args.outcome == CallOutcome.callback_requested:
+            state = {**state, "callback_requested": True}
+            details = (end_args.callback_details or "").strip()
+            if details:
+                collected = {**state.get("collected_data", {})}
+                collected["callback_details"] = details
+                state = {**state, "collected_data": collected}
+        self.call.agent_state = state
+
         self.call.ended_at = datetime.now(timezone.utc)
         self.call.outcome = end_args.outcome
         self.call.status = (
@@ -137,11 +185,12 @@ class VerificationToolbox:
             if end_args.outcome == CallOutcome.failed
             else CallStatus.ended
         )
-        upsert_verification_result(self.db, self.call)
+        result = upsert_verification_result(self.db, self.call)
         self.db.flush()
         return {
             "ended": True,
             "outcome": end_args.outcome.value,
+            "successful": bool(result and result.successful),
             "note": (
                 "The call is ended. Give a short closing line and do not ask "
                 "more questions."
