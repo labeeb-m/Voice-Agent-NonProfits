@@ -22,4 +22,5 @@ LLM_OUTPUT_USD_PER_MILLION = float(os.getenv("LLM_OUTPUT_USD_PER_MILLION", "2.50
 CORS_ORIGINS = [
     "http://localhost:3000",
     "http://127.0.0.1:3000",
+    "https://voice-agent-non-profits.vercel.app",
 ]
