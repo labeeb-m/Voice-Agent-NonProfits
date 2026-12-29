@@ -64,6 +64,36 @@ type TranscriptLine = {
   text: string;
 };
 
+type Persona =
+  | "cooperative"
+  | "vague"
+  | "rambling"
+  | "hostile"
+  | "changed_circumstances";
+
+type SimulationCheck = {
+  name: string;
+  passed: boolean;
+  detail: string;
+};
+
+type SimulationReport = {
+  call_id: string;
+  nonprofit_id: string;
+  nonprofit_name: string;
+  persona: Persona;
+  status: string;
+  outcome: string | null;
+  successful: boolean;
+  passed: boolean;
+  checks: SimulationCheck[];
+  transcript: TranscriptLine[];
+  agent_state: AgentState;
+  verification_result: Record<string, unknown> | null;
+  expected_facts: Record<string, unknown>;
+  ended_by_agent: boolean;
+};
+
 const CHECKLIST_LABELS: Record<string, string> = {
   contact_verified: "Contact verified",
   operational_status: "Operational status",
@@ -72,6 +102,38 @@ const CHECKLIST_LABELS: Record<string, string> = {
   storage_capacity: "Storage capacity",
   receiving_hours: "Receiving hours",
 };
+
+const PERSONAS: { value: Persona; label: string; description: string }[] = [
+  {
+    value: "cooperative",
+    label: "Cooperative",
+    description: "Answers everything clearly.",
+  },
+  {
+    value: "vague",
+    label: "Vague",
+    description: "Gives incomplete answers and needs follow-up questions.",
+  },
+  {
+    value: "rambling",
+    label: "Rambling",
+    description: "Goes off-topic often.",
+  },
+  {
+    value: "hostile",
+    label: "Hostile",
+    description: "Does not want to answer questions.",
+  },
+  {
+    value: "changed_circumstances",
+    label: "Changed circumstances",
+    description: "Reports information different from the existing profile.",
+  },
+];
+
+function personaLabel(value: string): string {
+  return PERSONAS.find((item) => item.value === value)?.label || value;
+}
 
 function hoursFromNow(value: string | null): string {
   if (!value) return "soon";
@@ -110,6 +172,10 @@ export default function DashboardPage() {
   const [startingCall, setStartingCall] = useState(false);
   const [sendingMessage, setSendingMessage] = useState(false);
   const [endingCall, setEndingCall] = useState(false);
+  const [persona, setPersona] = useState<Persona>("cooperative");
+  const [simulatingId, setSimulatingId] = useState<string | null>(null);
+  const [simulationReport, setSimulationReport] =
+    useState<SimulationReport | null>(null);
   const transcriptEndRef = useRef<HTMLDivElement | null>(null);
 
   const [voiceOn, setVoiceOn] = useState(false);
@@ -269,6 +335,31 @@ export default function DashboardPage() {
           err instanceof Error ? err.message : "Could not play the agent reply."
         );
       }
+    }
+  };
+
+  const runSimulation = async (np: Nonprofit) => {
+    setSimulatingId(np.id);
+    setError(null);
+    try {
+      const res = await fetch(`${BACKEND_URL}/api/simulations/run`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ nonprofit_id: np.id, persona }),
+      });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body.detail || `Request failed (${res.status})`);
+      }
+      const report: SimulationReport = await res.json();
+      setSimulationReport(report);
+      await load();
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Could not run the simulation"
+      );
+    } finally {
+      setSimulatingId(null);
     }
   };
 
@@ -619,8 +710,35 @@ export default function DashboardPage() {
 
             <section>
               <h2 className="text-lg font-semibold">Verification Queue</h2>
-              <p className="mb-4 text-sm text-slate-500">
-                Profiles you added for a verification call.
+              <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+                <p className="text-sm text-slate-500">
+                  Profiles you added for a verification call. Run a simulated
+                  call to test the agent with a second AI representative.
+                </p>
+                <label className="flex items-center gap-2 text-sm text-slate-600">
+                  Simulated persona
+                  <select
+                    value={persona}
+                    onChange={(event) =>
+                      setPersona(event.target.value as Persona)
+                    }
+                    disabled={simulatingId !== null}
+                    className="rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-sm text-slate-800 disabled:opacity-50"
+                  >
+                    {PERSONAS.map((item) => (
+                      <option
+                        key={item.value}
+                        value={item.value}
+                        title={item.description}
+                      >
+                        {item.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+              <p className="mb-4 text-xs text-slate-500">
+                {PERSONAS.find((item) => item.value === persona)?.description}
               </p>
               <div className="overflow-hidden rounded-xl border border-slate-200 bg-white">
                 <table className="w-full text-left text-sm">
@@ -660,19 +778,37 @@ export default function DashboardPage() {
                         <td className="px-5 py-4 text-slate-600">
                           {daysAgo(np.last_verified_at)}
                         </td>
-                        <td className="px-5 py-4 text-right">
-                          <button
-                            type="button"
-                            onClick={() => startCall(np)}
-                            disabled={
-                              startingCall ||
-                              callRecord !== null ||
-                              np.cooling_down
-                            }
-                            className="rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-700 disabled:opacity-50"
-                          >
-                            {np.cooling_down ? "Cooling down" : "Start call"}
-                          </button>
+                        <td className="px-5 py-4">
+                          <div className="flex justify-end gap-2">
+                            <button
+                              type="button"
+                              onClick={() => startCall(np)}
+                              disabled={
+                                startingCall ||
+                                simulatingId !== null ||
+                                callRecord !== null ||
+                                np.cooling_down
+                              }
+                              className="rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-700 disabled:opacity-50"
+                            >
+                              {np.cooling_down ? "Cooling down" : "Start call"}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void runSimulation(np)}
+                              disabled={
+                                simulatingId !== null ||
+                                startingCall ||
+                                callRecord !== null
+                              }
+                              className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-800 hover:bg-slate-100 disabled:opacity-50"
+                              title={`Run an automated call with the ${personaLabel(persona)} persona`}
+                            >
+                              {simulatingId === np.id
+                                ? "Simulating..."
+                                : "Simulate"}
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     ))}
@@ -916,6 +1052,125 @@ export default function DashboardPage() {
                 </form>
               </>
             )}
+          </div>
+        </div>
+      )}
+
+      {simulationReport && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+          <div className="flex max-h-[88vh] w-full max-w-2xl flex-col rounded-2xl bg-white shadow-xl">
+            <div className="flex items-start justify-between gap-4 border-b border-slate-200 px-6 py-4">
+              <div>
+                <h3 className="text-base font-semibold">
+                  Simulated call: {simulationReport.nonprofit_name}
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Persona: {personaLabel(simulationReport.persona)} · outcome:{" "}
+                  {simulationReport.outcome || "none"} ·{" "}
+                  {simulationReport.successful
+                    ? "successful verification"
+                    : "not a successful verification"}
+                </p>
+              </div>
+              <span
+                className={`shrink-0 rounded px-2 py-1 text-xs font-medium ${
+                  simulationReport.passed
+                    ? "bg-green-100 text-green-800"
+                    : "bg-red-100 text-red-800"
+                }`}
+              >
+                {simulationReport.passed
+                  ? "All checks passed"
+                  : "Some checks failed"}
+              </span>
+            </div>
+
+            <div className="flex-1 space-y-4 overflow-y-auto px-6 py-4">
+              <div>
+                <p className="mb-2 text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                  Checks
+                </p>
+                <ul className="space-y-1">
+                  {simulationReport.checks.map((check) => (
+                    <li key={check.name} className="flex gap-2 text-sm">
+                      <span
+                        className={`shrink-0 font-semibold ${
+                          check.passed ? "text-green-700" : "text-red-700"
+                        }`}
+                      >
+                        {check.passed ? "PASS" : "FAIL"}
+                      </span>
+                      <span className="text-slate-700">
+                        <span className="font-medium">{check.name}:</span>{" "}
+                        {check.detail}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+
+              <div>
+                <p className="mb-2 text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                  Saved field status
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  {Object.entries(CHECKLIST_LABELS).map(([field, label]) => {
+                    const status =
+                      simulationReport.agent_state.field_status[field] ||
+                      "unconfirmed";
+                    const color =
+                      status === "confirmed"
+                        ? "bg-green-100 text-green-800"
+                        : status === "unknown"
+                          ? "bg-slate-200 text-slate-700"
+                          : "bg-amber-100 text-amber-800";
+                    return (
+                      <span
+                        key={field}
+                        className={`rounded px-2 py-0.5 text-xs font-medium ${color}`}
+                      >
+                        {label}: {status}
+                      </span>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div>
+                <p className="mb-2 text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                  Conversation
+                </p>
+                <div className="space-y-2">
+                  {simulationReport.transcript.map((line, index) => (
+                    <div
+                      key={index}
+                      className={
+                        line.role === "agent"
+                          ? "ml-auto max-w-[85%] rounded-xl bg-slate-900 px-4 py-2 text-sm text-white"
+                          : "mr-auto max-w-[85%] rounded-xl bg-slate-100 px-4 py-2 text-sm text-slate-800"
+                      }
+                    >
+                      <p className="mb-0.5 text-[10px] uppercase tracking-wide opacity-60">
+                        {line.role === "agent"
+                          ? "Agent"
+                          : `Simulated rep (${personaLabel(simulationReport.persona)})`}
+                      </p>
+                      {line.text}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex justify-end border-t border-slate-200 px-6 py-3">
+              <button
+                type="button"
+                onClick={() => setSimulationReport(null)}
+                className="rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-700"
+              >
+                Close
+              </button>
+            </div>
           </div>
         </div>
       )}

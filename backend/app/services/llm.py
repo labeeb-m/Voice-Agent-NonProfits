@@ -1,4 +1,5 @@
 import json
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -40,11 +41,27 @@ def get_client() -> genai.Client:
     return _client
 
 
+MAX_ATTEMPTS = 6
+
+
+def _retry_delay_seconds(exc: Exception, attempt: int) -> float:
+    """Read the retry delay from the API error, or use a short backoff."""
+    text = str(exc)
+    for pattern in (
+        r"retryDelay['\"]?\s*:\s*['\"]?(\d+(?:\.\d+)?)s",
+        r"retry in (\d+(?:\.\d+)?)s",
+    ):
+        match = re.search(pattern, text)
+        if match:
+            return min(float(match.group(1)) + 1.0, 65.0)
+    return min(2.0 ** (attempt + 1), 65.0)
+
+
 def _generate(
     contents: list[types.Content],
     config: types.GenerateContentConfig,
 ) -> types.GenerateContentResponse:
-    for attempt in range(2):
+    for attempt in range(MAX_ATTEMPTS):
         try:
             return get_client().models.generate_content(
                 model=MODEL_ID,
@@ -53,8 +70,8 @@ def _generate(
             )
         except genai_errors.APIError as exc:
             code = getattr(exc, "code", None)
-            if code in (429, 503) and attempt == 0:
-                time.sleep(1.5)
+            if code in (429, 503) and attempt < MAX_ATTEMPTS - 1:
+                time.sleep(_retry_delay_seconds(exc, attempt))
                 continue
             raise
     raise RuntimeError("The language model request failed.")
@@ -89,6 +106,41 @@ def _json_safe(value: Any) -> dict[str, Any]:
     if not isinstance(value, dict):
         value = {"result": value}
     return json.loads(json.dumps(value, default=str))
+
+
+def run_text_turn(
+    system_instruction: str,
+    history: list[dict[str, str]],
+    *,
+    max_tokens: int = 300,
+    temperature: float = 0.7,
+) -> str:
+    """Run one plain text turn with no tools.
+
+    Used for the simulated representative. It has no backend tools and no
+    database access.
+    """
+    contents: list[types.Content] = []
+    for line in history:
+        role = "model" if line.get("role") == "assistant" else "user"
+        contents.append(
+            types.Content(
+                role=role,
+                parts=[types.Part.from_text(text=str(line.get("content", "")))],
+            )
+        )
+
+    config = types.GenerateContentConfig(
+        system_instruction=system_instruction,
+        max_output_tokens=max_tokens,
+        temperature=temperature,
+        thinking_config=types.ThinkingConfig(thinking_budget=0),
+    )
+    response = _generate(contents, config)
+    parsed = _parse_response(response)
+    if not parsed.text:
+        raise RuntimeError("The language model returned an empty reply.")
+    return parsed.text
 
 
 def run_tool_turn(

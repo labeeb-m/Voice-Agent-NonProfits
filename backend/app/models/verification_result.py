@@ -1,6 +1,6 @@
 import uuid
 
-from sqlalchemy import Column, DateTime, ForeignKey, func
+from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Text, false, func
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import relationship
 
@@ -22,6 +22,8 @@ class VerificationResult(Base):
     collected_data = Column(JSONB, nullable=False, default=dict)
     field_evidence = Column(JSONB, nullable=False, default=dict)
     confidence = Column(JSONB, nullable=False, default=dict)
+    outcome = Column(Text, nullable=True)
+    successful = Column(Boolean, nullable=False, default=False, server_default=false())
     created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
     call = relationship("Call", back_populates="verification_result")
