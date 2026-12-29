@@ -8,7 +8,11 @@ from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types
 
-from app.core.config import GEMINI_API_KEY
+from app.core.config import (
+    GEMINI_API_KEY,
+    LLM_INPUT_USD_PER_MILLION,
+    LLM_OUTPUT_USD_PER_MILLION,
+)
 
 MODEL_ID = "gemini-2.5-flash"
 
@@ -101,6 +105,51 @@ def _parse_response(response: types.GenerateContentResponse) -> ModelResponse:
     )
 
 
+def _record_usage(
+    usage: dict[str, Any] | None,
+    response: types.GenerateContentResponse,
+) -> None:
+    """Add one model response's token counts to the call usage record."""
+    if usage is None:
+        return
+    meta = getattr(response, "usage_metadata", None)
+    input_tokens = int(getattr(meta, "prompt_token_count", 0) or 0)
+    output_tokens = int(getattr(meta, "candidates_token_count", 0) or 0)
+    total_tokens = int(getattr(meta, "total_token_count", 0) or 0)
+    if not total_tokens:
+        total_tokens = input_tokens + output_tokens
+    usage["input_tokens"] = int(usage.get("input_tokens", 0) or 0) + input_tokens
+    usage["output_tokens"] = int(usage.get("output_tokens", 0) or 0) + output_tokens
+    usage["total_tokens"] = int(usage.get("total_tokens", 0) or 0) + total_tokens
+    usage["llm_calls"] = int(usage.get("llm_calls", 0) or 0) + 1
+    usage["model"] = MODEL_ID
+
+
+def cost_summary(usage: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Turn a logged token record into token counts and an estimated cost."""
+    if not usage:
+        return None
+    input_tokens = int(usage.get("input_tokens", 0) or 0)
+    output_tokens = int(usage.get("output_tokens", 0) or 0)
+    total_tokens = int(usage.get("total_tokens", 0) or 0) or (
+        input_tokens + output_tokens
+    )
+    estimated_usd = (
+        input_tokens * LLM_INPUT_USD_PER_MILLION
+        + output_tokens * LLM_OUTPUT_USD_PER_MILLION
+    ) / 1_000_000
+    return {
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "total_tokens": total_tokens,
+        "llm_calls": int(usage.get("llm_calls", 0) or 0),
+        "model": usage.get("model") or MODEL_ID,
+        "input_usd_per_million": LLM_INPUT_USD_PER_MILLION,
+        "output_usd_per_million": LLM_OUTPUT_USD_PER_MILLION,
+        "estimated_usd": round(estimated_usd, 6),
+    }
+
+
 def _json_safe(value: Any) -> dict[str, Any]:
     """Tool results must be JSON objects for Gemini function responses."""
     if not isinstance(value, dict):
@@ -114,6 +163,7 @@ def run_text_turn(
     *,
     max_tokens: int = 300,
     temperature: float = 0.7,
+    usage: dict[str, Any] | None = None,
 ) -> str:
     """Run one plain text turn with no tools.
 
@@ -137,6 +187,7 @@ def run_text_turn(
         thinking_config=types.ThinkingConfig(thinking_budget=0),
     )
     response = _generate(contents, config)
+    _record_usage(usage, response)
     parsed = _parse_response(response)
     if not parsed.text:
         raise RuntimeError("The language model returned an empty reply.")
@@ -152,6 +203,7 @@ def run_tool_turn(
     max_rounds: int = 6,
     max_tokens: int = 700,
     temperature: float = 0.3,
+    usage: dict[str, Any] | None = None,
 ) -> str:
     """Run one agent turn with backend-defined tools.
 
@@ -181,6 +233,7 @@ def run_tool_turn(
 
     for _ in range(max_rounds):
         response = _generate(contents, config)
+        _record_usage(usage, response)
         parsed = _parse_response(response)
         if not parsed.tool_calls:
             if not parsed.text:

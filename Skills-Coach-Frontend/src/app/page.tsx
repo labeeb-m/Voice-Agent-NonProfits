@@ -62,6 +62,70 @@ type MessageResponse = {
 type TranscriptLine = {
   role: "agent" | "contact";
   text: string;
+  at?: string;
+};
+
+type TokenCost = {
+  input_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  llm_calls: number;
+  model: string | null;
+  input_usd_per_million: number;
+  output_usd_per_million: number;
+  estimated_usd: number;
+};
+
+type FieldCounts = {
+  confirmed: number;
+  changed: number;
+  unknown: number;
+  unconfirmed: number;
+};
+
+type CallFieldResult = {
+  field: string;
+  label: string;
+  status: FieldStatus;
+  display_status: "Confirmed" | "Changed" | "Unknown" | "Not confirmed";
+  on_file: string | null;
+  heard: string;
+  changed: boolean;
+  quote: string | null;
+};
+
+type CallResult = {
+  call_id: string;
+  nonprofit_id: string;
+  nonprofit_name: string;
+  status: string;
+  outcome: string | null;
+  outcome_label: string;
+  successful: boolean;
+  started_at: string | null;
+  ended_at: string | null;
+  requires_human_review: boolean;
+  review_note: string | null;
+  profile_modified: boolean;
+  fields: CallFieldResult[];
+  counts: FieldCounts;
+  cost: TokenCost | null;
+  transcript: TranscriptLine[];
+};
+
+type CallSummary = {
+  call_id: string;
+  nonprofit_id: string;
+  nonprofit_name: string;
+  status: string;
+  outcome: string | null;
+  outcome_label: string;
+  successful: boolean;
+  started_at: string | null;
+  ended_at: string | null;
+  requires_human_review: boolean;
+  counts: FieldCounts;
+  cost: TokenCost | null;
 };
 
 type Persona =
@@ -153,6 +217,31 @@ function daysAgo(value: string | null): string {
   return days === 1 ? "1 day ago" : `${days} days ago`;
 }
 
+function formatDateTime(value: string | null): string {
+  if (!value) return "Not finished";
+  return new Date(value).toLocaleString();
+}
+
+function formatTime(value?: string): string {
+  if (!value) return "";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  return date.toLocaleTimeString([], {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+}
+
+function formatCost(cost: TokenCost | null): string {
+  if (!cost) return "Not logged";
+  return `$${cost.estimated_usd.toFixed(4)} estimated`;
+}
+
+function summaryCounts(counts: FieldCounts): string {
+  return `${counts.confirmed} confirmed · ${counts.changed} changed · ${counts.unknown} unknown · ${counts.unconfirmed} not confirmed`;
+}
+
 export default function DashboardPage() {
   const [allNonprofits, setAllNonprofits] = useState<Nonprofit[]>([]);
   const [staleResults, setStaleResults] = useState<QueueItem[]>([]);
@@ -176,6 +265,9 @@ export default function DashboardPage() {
   const [simulatingId, setSimulatingId] = useState<string | null>(null);
   const [simulationReport, setSimulationReport] =
     useState<SimulationReport | null>(null);
+  const [callHistory, setCallHistory] = useState<CallSummary[]>([]);
+  const [callResult, setCallResult] = useState<CallResult | null>(null);
+  const [resultLoadingId, setResultLoadingId] = useState<string | null>(null);
   const transcriptEndRef = useRef<HTMLDivElement | null>(null);
 
   const [voiceOn, setVoiceOn] = useState(false);
@@ -203,17 +295,20 @@ export default function DashboardPage() {
   const load = useCallback(async () => {
     setError(null);
     try {
-      const [allRes, queueRes, recentRes] = await Promise.all([
+      const [allRes, queueRes, recentRes, callsRes] = await Promise.all([
         fetch(`${BACKEND_URL}/api/nonprofits`),
         fetch(`${BACKEND_URL}/api/queue`),
         fetch(`${BACKEND_URL}/api/nonprofits/recent`),
+        fetch(`${BACKEND_URL}/api/calls?limit=20`),
       ]);
       if (!allRes.ok) throw new Error(`Request failed (${allRes.status})`);
       if (!queueRes.ok) throw new Error(`Request failed (${queueRes.status})`);
       if (!recentRes.ok) throw new Error(`Request failed (${recentRes.status})`);
+      if (!callsRes.ok) throw new Error(`Request failed (${callsRes.status})`);
       setAllNonprofits(await allRes.json());
       setQueue(await queueRes.json());
       setRecent(await recentRes.json());
+      setCallHistory(await callsRes.json());
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not load data");
     } finally {
@@ -590,6 +685,35 @@ export default function DashboardPage() {
     await load();
   };
 
+  const openCallResult = async (callId: string) => {
+    setResultLoadingId(callId);
+    setError(null);
+    try {
+      const res = await fetch(`${BACKEND_URL}/api/calls/${callId}/result`);
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body.detail || `Request failed (${res.status})`);
+      }
+      const data: CallResult = await res.json();
+      cancelRecording();
+      stopSpeaking();
+      setCallTarget(null);
+      setCallRecord(null);
+      setTranscript([]);
+      setAgentState(null);
+      setContactMessage("");
+      setSimulationReport(null);
+      setCallResult(data);
+      await load();
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Could not load the call result"
+      );
+    } finally {
+      setResultLoadingId(null);
+    }
+  };
+
   const callEnded = callRecord !== null && callRecord.status !== "in_progress";
   const callSuccessful = callRecord?.outcome === "completed";
   const profileRows = showStale ? staleResults : allNonprofits;
@@ -854,6 +978,87 @@ export default function DashboardPage() {
                 </table>
               </div>
             </section>
+
+            <section>
+              <h2 className="text-lg font-semibold">Call Results</h2>
+              <p className="mb-4 text-sm text-slate-500">
+                Recent calls, newest first. Open a call to see the outcome,
+                each field next to the value on file, the quote from the call,
+                and the token cost.
+              </p>
+              <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white">
+                <table className="w-full text-left text-sm">
+                  <thead className="bg-slate-100 text-slate-600">
+                    <tr>
+                      <th className="px-5 py-3 font-medium">Nonprofit</th>
+                      <th className="px-5 py-3 font-medium">When</th>
+                      <th className="px-5 py-3 font-medium">Outcome</th>
+                      <th className="px-5 py-3 font-medium">Fields</th>
+                      <th className="px-5 py-3 font-medium">Cost</th>
+                      <th className="px-5 py-3 font-medium text-right">
+                        Action
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {callHistory.length === 0 && (
+                      <tr>
+                        <td colSpan={6} className="px-5 py-6 text-slate-500">
+                          No calls yet. Start a call or run a simulation to see
+                          its result here.
+                        </td>
+                      </tr>
+                    )}
+                    {callHistory.map((item) => (
+                      <tr key={item.call_id}>
+                        <td className="px-5 py-4">
+                          <p className="font-medium">{item.nonprofit_name}</p>
+                          {item.requires_human_review && (
+                            <span className="mt-1 inline-block rounded bg-orange-100 px-2 py-0.5 text-xs font-medium text-orange-800">
+                              Requires human review
+                            </span>
+                          )}
+                        </td>
+                        <td className="px-5 py-4 text-slate-600">
+                          {formatDateTime(item.ended_at || item.started_at)}
+                        </td>
+                        <td className="px-5 py-4">
+                          <span
+                            className={`rounded px-2 py-0.5 text-xs font-medium ${
+                              item.status === "in_progress"
+                                ? "bg-amber-100 text-amber-800"
+                                : item.successful
+                                  ? "bg-green-100 text-green-800"
+                                  : "bg-slate-200 text-slate-700"
+                            }`}
+                          >
+                            {item.outcome_label}
+                          </span>
+                        </td>
+                        <td className="px-5 py-4 text-xs text-slate-600">
+                          {summaryCounts(item.counts)}
+                        </td>
+                        <td className="px-5 py-4 text-slate-600">
+                          {formatCost(item.cost)}
+                        </td>
+                        <td className="px-5 py-4 text-right">
+                          <button
+                            type="button"
+                            onClick={() => void openCallResult(item.call_id)}
+                            disabled={resultLoadingId !== null}
+                            className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-800 hover:bg-slate-100 disabled:opacity-50"
+                          >
+                            {resultLoadingId === item.call_id
+                              ? "Loading..."
+                              : "View results"}
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </section>
           </>
         )}
       </main>
@@ -985,13 +1190,25 @@ export default function DashboardPage() {
                     : "This was not a successful verification."}{" "}
                   The transcript and verification result are saved.
                 </p>
-                <button
-                  type="button"
-                  onClick={closeEndedCall}
-                  className="rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-700"
-                >
-                  Close
-                </button>
+                <div className="flex shrink-0 items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void openCallResult(callRecord.id)}
+                    disabled={resultLoadingId === callRecord.id}
+                    className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-800 hover:bg-slate-100 disabled:opacity-50"
+                  >
+                    {resultLoadingId === callRecord.id
+                      ? "Loading..."
+                      : "View results"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={closeEndedCall}
+                    className="rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-700"
+                  >
+                    Close
+                  </button>
+                </div>
               </div>
             ) : (
               <>
@@ -1162,10 +1379,242 @@ export default function DashboardPage() {
               </div>
             </div>
 
-            <div className="flex justify-end border-t border-slate-200 px-6 py-3">
+            <div className="flex justify-end gap-2 border-t border-slate-200 px-6 py-3">
+              <button
+                type="button"
+                onClick={() => void openCallResult(simulationReport.call_id)}
+                disabled={resultLoadingId === simulationReport.call_id}
+                className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-800 hover:bg-slate-100 disabled:opacity-50"
+              >
+                {resultLoadingId === simulationReport.call_id
+                  ? "Loading..."
+                  : "View call summary"}
+              </button>
               <button
                 type="button"
                 onClick={() => setSimulationReport(null)}
+                className="rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-700"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {callResult && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-900/50 p-4">
+          <div className="flex max-h-[90vh] w-full max-w-4xl flex-col rounded-2xl bg-white shadow-xl">
+            <div className="flex items-start justify-between gap-4 border-b border-slate-200 px-6 py-4">
+              <div>
+                <h3 className="text-base font-semibold">
+                  {callResult.nonprofit_name}
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Call result ·{" "}
+                  {formatDateTime(callResult.ended_at || callResult.started_at)}
+                </p>
+              </div>
+              <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
+                {callResult.requires_human_review && (
+                  <span className="rounded bg-orange-100 px-2 py-1 text-xs font-medium text-orange-800">
+                    Requires human review
+                  </span>
+                )}
+                <span
+                  className={`rounded px-2 py-1 text-xs font-medium ${
+                    callResult.successful
+                      ? "bg-green-100 text-green-800"
+                      : callResult.status === "in_progress"
+                        ? "bg-amber-100 text-amber-800"
+                        : "bg-slate-200 text-slate-700"
+                  }`}
+                >
+                  {callResult.outcome_label}
+                </span>
+              </div>
+            </div>
+
+            <div className="flex-1 space-y-5 overflow-y-auto px-6 py-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-4 py-3">
+                <div>
+                  <p className="text-sm font-medium text-slate-800">
+                    {callResult.cost
+                      ? `Estimated cost: $${callResult.cost.estimated_usd.toFixed(4)}`
+                      : "Token usage was not logged for this call."}
+                  </p>
+                  {callResult.cost && (
+                    <p className="text-xs text-slate-500">
+                      {callResult.cost.input_tokens.toLocaleString()} input
+                      tokens · {callResult.cost.output_tokens.toLocaleString()}{" "}
+                      output tokens · {callResult.cost.llm_calls} model requests
+                      {callResult.cost.model ? ` · ${callResult.cost.model}` : ""}
+                    </p>
+                  )}
+                </div>
+                {callResult.cost && (
+                  <p className="text-xs text-slate-500">
+                    Rates: ${callResult.cost.input_usd_per_million.toFixed(2)} / $
+                    {callResult.cost.output_usd_per_million.toFixed(2)} per 1M
+                    tokens
+                  </p>
+                )}
+              </div>
+
+              {callResult.requires_human_review && (
+                <div className="rounded-lg border border-orange-200 bg-orange-50 px-4 py-3 text-sm text-orange-900">
+                  <p className="font-medium">Requires human review</p>
+                  <p className="mt-1">
+                    {callResult.review_note ||
+                      "This call has a finding that needs a person to review it."}
+                  </p>
+                </div>
+              )}
+
+              <div>
+                <h4 className="mb-2 text-sm font-semibold">
+                  Verification summary
+                </h4>
+                <div className="overflow-x-auto rounded-lg border border-slate-200">
+                  <table className="w-full text-left text-sm">
+                    <thead className="bg-slate-100 text-slate-600">
+                      <tr>
+                        <th className="px-4 py-3 font-medium">Field</th>
+                        <th className="px-4 py-3 font-medium">On file</th>
+                        <th className="px-4 py-3 font-medium">
+                          Heard on the call
+                        </th>
+                        <th className="px-4 py-3 font-medium">Status</th>
+                        <th className="px-4 py-3 font-medium">
+                          Quote from the call
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {callResult.fields.map((item) => {
+                        const badge =
+                          item.display_status === "Confirmed"
+                            ? "bg-green-100 text-green-800"
+                            : item.display_status === "Changed"
+                              ? "bg-blue-100 text-blue-800"
+                              : item.display_status === "Unknown"
+                                ? "bg-slate-200 text-slate-700"
+                                : "bg-amber-100 text-amber-800";
+                        return (
+                          <tr
+                            key={item.field}
+                            className={item.changed ? "bg-blue-50/60" : ""}
+                          >
+                            <td className="px-4 py-3 align-top font-medium">
+                              {item.label}
+                            </td>
+                            <td className="px-4 py-3 align-top text-slate-600">
+                              {item.on_file || "Not on file"}
+                            </td>
+                            <td
+                              className={`px-4 py-3 align-top ${
+                                item.changed
+                                  ? "font-semibold text-blue-900"
+                                  : "text-slate-800"
+                              }`}
+                            >
+                              {item.heard}
+                            </td>
+                            <td className="px-4 py-3 align-top">
+                              <span
+                                className={`whitespace-nowrap rounded px-2 py-0.5 text-xs font-medium ${badge}`}
+                              >
+                                {item.display_status}
+                              </span>
+                            </td>
+                            <td className="px-4 py-3 align-top text-xs italic text-slate-600">
+                              {item.quote
+                                ? `“${item.quote}”`
+                                : "No quote recorded."}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div>
+                <h4 className="mb-2 text-sm font-semibold">
+                  Verification outcome
+                </h4>
+                <dl className="divide-y divide-slate-100 rounded-lg border border-slate-200 text-sm">
+                  <div className="flex justify-between px-4 py-2.5">
+                    <dt className="text-slate-600">Confirmed fields</dt>
+                    <dd className="font-semibold">
+                      {callResult.counts.confirmed}
+                    </dd>
+                  </div>
+                  <div className="flex justify-between px-4 py-2.5">
+                    <dt className="text-slate-600">Changed fields</dt>
+                    <dd className="font-semibold">
+                      {callResult.counts.changed}
+                    </dd>
+                  </div>
+                  <div className="flex justify-between px-4 py-2.5">
+                    <dt className="text-slate-600">Unknown fields</dt>
+                    <dd className="font-semibold">
+                      {callResult.counts.unknown}
+                    </dd>
+                  </div>
+                  <div className="flex justify-between px-4 py-2.5">
+                    <dt className="text-slate-600">Unconfirmed fields</dt>
+                    <dd className="font-semibold">
+                      {callResult.counts.unconfirmed}
+                    </dd>
+                  </div>
+                </dl>
+              </div>
+
+              <details className="rounded-lg border border-slate-200 bg-white">
+                <summary className="cursor-pointer px-4 py-3 text-sm font-semibold text-slate-800">
+                  Call transcript ({callResult.transcript.length} lines)
+                </summary>
+                <div className="space-y-2 border-t border-slate-200 px-4 py-3">
+                  {callResult.transcript.length === 0 && (
+                    <p className="text-sm text-slate-500">
+                      No transcript was saved.
+                    </p>
+                  )}
+                  {callResult.transcript.map((line, index) => (
+                    <div
+                      key={index}
+                      className={
+                        line.role === "agent"
+                          ? "ml-auto max-w-[85%] rounded-xl bg-slate-900 px-4 py-2 text-sm text-white"
+                          : "mr-auto max-w-[85%] rounded-xl bg-slate-100 px-4 py-2 text-sm text-slate-800"
+                      }
+                    >
+                      <p className="mb-0.5 flex items-center justify-between gap-2 text-[10px] uppercase tracking-wide opacity-60">
+                        <span>
+                          {line.role === "agent" ? "Agent" : "Contact"}
+                        </span>
+                        {line.at && (
+                          <span className="normal-case">
+                            {formatTime(line.at)}
+                          </span>
+                        )}
+                      </p>
+                      {line.text}
+                    </div>
+                  ))}
+                </div>
+              </details>
+            </div>
+
+            <div className="flex items-center justify-between gap-3 border-t border-slate-200 px-6 py-3">
+              <p className="text-xs text-slate-500">
+                The stored non-profit profile has not been modified.
+              </p>
+              <button
+                type="button"
+                onClick={() => setCallResult(null)}
                 className="rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-700"
               >
                 Close

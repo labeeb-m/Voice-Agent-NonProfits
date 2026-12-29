@@ -46,6 +46,7 @@ class Call(Base):
     outcome = Column(Enum(CallOutcome, name="call_outcome"), nullable=True)
     transcript = Column(JSONB, nullable=False, default=list)
     agent_state = Column(JSONB, nullable=True)
+    token_usage = Column(JSONB, nullable=True)
 
     nonprofit = relationship("Nonprofit", back_populates="calls")
     verification_result = relationship(

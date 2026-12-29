@@ -155,6 +155,7 @@ def generate_reply(
     nonprofit_name: str,
     facts: dict[str, Any],
     transcript: list[dict[str, Any]],
+    usage: dict[str, Any] | None = None,
 ) -> str:
     """Generate the simulated representative's next line from the transcript."""
     history: list[dict[str, str]] = []
@@ -171,6 +172,7 @@ def generate_reply(
             history,
             max_tokens=180,
             temperature=0.8,
+            usage=usage,
         )
     except Exception as exc:
         raise RepresentativeError(

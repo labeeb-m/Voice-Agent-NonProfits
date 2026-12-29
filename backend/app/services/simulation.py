@@ -71,6 +71,14 @@ class SimulationError(Exception):
     """The automated conversation could not finish."""
 
 
+def _transcript_line(role: str, text: str) -> dict[str, str]:
+    return {
+        "role": role,
+        "text": text,
+        "at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
 def _profile_snapshot(nonprofit: Nonprofit) -> dict[str, Any]:
     return {
         "name": nonprofit.name,
@@ -544,9 +552,12 @@ def run_automated_call(
     db.add(call)
     db.flush()
     toolbox = VerificationToolbox(db, call)
+    usage: dict[str, Any] = {}
 
-    opening = agent.start_conversation(call.agent_state, toolbox.execute)
-    transcript: list[dict[str, Any]] = [{"role": "agent", "text": opening}]
+    opening = agent.start_conversation(
+        call.agent_state, toolbox.execute, usage=usage
+    )
+    transcript: list[dict[str, Any]] = [_transcript_line("agent", opening)]
     call.transcript = transcript
 
     for _ in range(max_turns):
@@ -558,15 +569,16 @@ def run_automated_call(
                 nonprofit.name,
                 facts,
                 transcript,
+                usage=usage,
             )
         except representative.RepresentativeError as exc:
             raise SimulationError(str(exc)) from exc
-        transcript = [*transcript, {"role": "contact", "text": contact_reply}]
+        transcript = [*transcript, _transcript_line("contact", contact_reply)]
         call.transcript = transcript
 
         state = call.agent_state or agent.initial_state()
-        reply = agent.respond(transcript, state, toolbox.execute)
-        transcript = [*transcript, {"role": "agent", "text": reply}]
+        reply = agent.respond(transcript, state, toolbox.execute, usage=usage)
+        transcript = [*transcript, _transcript_line("agent", reply)]
         call.transcript = transcript
 
     ended_by_agent = call.status != CallStatus.in_progress
@@ -576,6 +588,7 @@ def run_automated_call(
         call.status = CallStatus.failed
         upsert_verification_result(db, call)
 
+    call.token_usage = usage or None
     db.commit()
     db.refresh(call)
     result = (

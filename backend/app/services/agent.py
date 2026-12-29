@@ -6,6 +6,7 @@ services/tools.py, scoped to one call and one non-profit. The backend merges
 the checklist so fields only move forward from unconfirmed to confirmed/unknown.
 """
 import json
+import re
 from typing import Any, Callable, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -34,6 +35,9 @@ COLLECTED_KEYS = [
     "receiving_hours",
     "callback_details",
 ]
+
+EVIDENCE_KEYS = ["contact_verified", *VERIFICATION_FIELDS]
+QUOTE_MAX_LENGTH = 500
 
 # Outcomes that mean the call did not verify the non-profit.
 UNSUCCESSFUL_OUTCOMES = (
@@ -109,6 +113,23 @@ class VerificationSubmission(BaseModel):
     storage_capacity: FieldStatus = "unconfirmed"
     receiving_hours: FieldStatus = "unconfirmed"
     collected_data: CollectedData = Field(default_factory=CollectedData)
+    evidence: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("evidence", mode="before")
+    @classmethod
+    def _clean_evidence(cls, value: Any) -> Any:
+        if value is None:
+            return {}
+        if not isinstance(value, dict):
+            raise ValueError("evidence must be an object of quotes by field.")
+        cleaned: dict[str, str] = {}
+        for key, quote in value.items():
+            if key not in EVIDENCE_KEYS or quote is None:
+                continue
+            text = str(quote).strip()
+            if text:
+                cleaned[key] = text[:QUOTE_MAX_LENGTH]
+        return cleaned
 
 
 SYSTEM_PROMPT = """You are an automated assistant calling on behalf of Stock.
@@ -148,7 +169,10 @@ Follow these rules on every turn:
    operational_status in collected_data to true if operating and false if not.
    If the contact corrects an earlier answer, call save_verification_result again
    with the field's status "confirmed" and the new value. The latest confirmed
-   answer replaces the earlier one.
+   answer replaces the earlier one. When you save a field, also include evidence
+   with a short exact quote from the contact that backs it. Example: evidence
+   {"location": "We moved to Lubbock, Texas"}. Quote only the contact's words
+   from this call.
 9. Keep each reply short and natural, like a phone call. One question per reply.
    Always reply in English.
 10. Vague, unclear, or wrongly transcribed answers: do not mark the field confirmed.
@@ -235,6 +259,7 @@ def initial_state() -> dict[str, Any]:
             **{field: "unconfirmed" for field in VERIFICATION_FIELDS},
         },
         "collected_data": {key: None for key in COLLECTED_KEYS},
+        "evidence": {},
         "callback_requested": False,
         "terminal_reason": None,
         "high_impact_findings": [],
@@ -366,6 +391,17 @@ def tool_declarations() -> list[dict[str, Any]]:
                             },
                         },
                     },
+                    "evidence": {
+                        "type": "object",
+                        "description": (
+                            "Short exact quotes from the contact that back the "
+                            "fields you save on this call. Use the contact's own "
+                            "words. Include a quote for each field you save."
+                        ),
+                        "properties": {
+                            key: {"type": "string"} for key in EVIDENCE_KEYS
+                        },
+                    },
                 },
             },
         },
@@ -469,6 +505,25 @@ def merge_submission(
         if new_status[field] != "confirmed":
             collected[field] = None
 
+    old_evidence = state.get("evidence") or {}
+    new_evidence: dict[str, str] = {}
+    contact_quote = submission.evidence.get("contact_verified") or old_evidence.get(
+        "contact_verified"
+    )
+    if new_status["contact_verified"] != "unconfirmed" and contact_quote:
+        new_evidence["contact_verified"] = contact_quote
+    for field in VERIFICATION_FIELDS:
+        status = new_status[field]
+        if status == "unconfirmed":
+            continue
+        proposed = getattr(submission, field)
+        if proposed in ("confirmed", "unknown"):
+            quote = submission.evidence.get(field)
+        else:
+            quote = old_evidence.get(field)
+        if quote:
+            new_evidence[field] = quote
+
     terminal_reason = state.get("terminal_reason")
     findings = list(state.get("high_impact_findings") or [])
     if submission.permanently_closed:
@@ -489,6 +544,7 @@ def merge_submission(
         "checklist": new_checklist,
         "field_status": new_status,
         "collected_data": collected,
+        "evidence": new_evidence,
         "callback_requested": bool(old_state_callback(state))
         or submission.callback_requested,
         "terminal_reason": terminal_reason,
@@ -512,6 +568,7 @@ def _run_turn(
     state: dict[str, Any],
     history: list[dict[str, str]],
     execute_tool: Callable[[ToolCall], dict[str, Any]],
+    usage: dict[str, Any] | None = None,
 ) -> str:
     try:
         reply = run_tool_turn(
@@ -521,6 +578,7 @@ def _run_turn(
             execute_tool,
             max_tokens=700,
             temperature=0.3,
+            usage=usage,
         )
     except RuntimeError as exc:
         raise AgentError(str(exc)) from exc
@@ -535,6 +593,7 @@ def _run_turn(
 def start_conversation(
     state: dict[str, Any],
     execute_tool: Callable[[ToolCall], dict[str, Any]],
+    usage: dict[str, Any] | None = None,
 ) -> str:
     """Generate the opening agent line. The agent must get the profile itself."""
     history = [
@@ -548,20 +607,21 @@ def start_conversation(
             ),
         }
     ]
-    return _run_turn(state, history, execute_tool)
+    return _run_turn(state, history, execute_tool, usage=usage)
 
 
 def respond(
     transcript: list[dict[str, Any]],
     state: dict[str, Any],
     execute_tool: Callable[[ToolCall], dict[str, Any]],
+    usage: dict[str, Any] | None = None,
 ) -> str:
     """Generate the next agent reply after the contact message in the transcript."""
     history: list[dict[str, str]] = []
     for line in transcript:
         role = "assistant" if line.get("role") == "agent" else "user"
         history.append({"role": role, "content": str(line.get("text", ""))})
-    return _run_turn(state, history, execute_tool)
+    return _run_turn(state, history, execute_tool, usage=usage)
 
 
 def build_verification_result(state: dict[str, Any]) -> dict[str, Any]:
@@ -569,10 +629,16 @@ def build_verification_result(state: dict[str, Any]) -> dict[str, Any]:
     field_status = state.get("field_status", {})
     checklist = state.get("checklist", {})
     collected = state.get("collected_data", {})
-    field_evidence = {
-        field: {"status": field_status.get(field, "unconfirmed")}
-        for field in ["contact_verified", *VERIFICATION_FIELDS]
-    }
+    evidence = state.get("evidence") or {}
+    field_evidence: dict[str, dict[str, Any]] = {}
+    for field in ["contact_verified", *VERIFICATION_FIELDS]:
+        entry: dict[str, Any] = {
+            "status": field_status.get(field, "unconfirmed")
+        }
+        quote = evidence.get(field)
+        if quote:
+            entry["quote"] = quote
+        field_evidence[field] = entry
     confidence = {
         field: CONFIDENCE_BY_STATUS.get(field_status.get(field, "unconfirmed"), 0.0)
         for field in ["contact_verified", *VERIFICATION_FIELDS]
@@ -588,3 +654,194 @@ def build_verification_result(state: dict[str, Any]) -> dict[str, Any]:
         "field_evidence": field_evidence,
         "confidence": confidence,
     }
+
+
+QUOTE_STOP_WORDS = {
+    "the",
+    "and",
+    "for",
+    "with",
+    "from",
+    "that",
+    "this",
+    "are",
+    "our",
+    "you",
+    "your",
+    "have",
+    "has",
+    "was",
+    "were",
+    "will",
+    "can",
+    "not",
+    "but",
+    "all",
+    "per",
+    "into",
+    "about",
+    "over",
+    "more",
+    "most",
+    "some",
+    "any",
+    "each",
+    "two",
+    "one",
+    "yes",
+    "yeah",
+    "sure",
+    "still",
+    "currently",
+    "right",
+    "now",
+    "is",
+    "to",
+    "in",
+    "of",
+    "at",
+    "on",
+    "it",
+    "we",
+    "us",
+    "my",
+    "me",
+    "be",
+    "do",
+    "if",
+    "no",
+    "so",
+}
+
+
+def _quote_tokens(value: Any) -> set[str]:
+    if isinstance(value, list):
+        text = " ".join(str(item) for item in value)
+    elif isinstance(value, dict):
+        text = " ".join(str(item) for item in value.values())
+    else:
+        text = str(value or "")
+    return {
+        token
+        for token in re.findall(r"[a-z0-9]+", text.lower())
+        if token not in QUOTE_STOP_WORDS and len(token) >= 2
+    }
+
+
+def _contact_lines(transcript: list[dict[str, Any]] | None) -> list[str]:
+    lines: list[str] = []
+    for line in transcript or []:
+        if line.get("role") != "contact":
+            continue
+        text = " ".join(str(line.get("text", "")).split())
+        if text:
+            lines.append(text)
+    return lines
+
+
+def _normalize_space(value: Any) -> str:
+    return " ".join(str(value or "").lower().split())
+
+
+def _quote_is_grounded(quote: Any, contact_text: str) -> bool:
+    clean = _normalize_space(quote).strip("\"' ")
+    if not clean:
+        return False
+    if clean in contact_text:
+        return True
+    words = clean.split()
+    if len(words) >= 4:
+        head = " ".join(words[:4])
+        tail = " ".join(words[-4:])
+        return head in contact_text and tail in contact_text
+    return False
+
+
+def find_quote_from_transcript(
+    field: str,
+    status: str,
+    value: Any,
+    transcript: list[dict[str, Any]] | None,
+) -> str | None:
+    """Find a contact line from the transcript that backs a field result."""
+    lines = _contact_lines(transcript)
+    if not lines:
+        return None
+    if status == "unknown":
+        pattern = re.compile(
+            r"\b(don'?t know|do not know|not sure|no idea|can'?t remember|"
+            r"cannot remember|not certain|unsure|i think so|maybe)\b",
+            re.I,
+        )
+        for line in reversed(lines):
+            if pattern.search(line):
+                return line[:QUOTE_MAX_LENGTH]
+        return None
+    if field == "contact_verified":
+        pattern = re.compile(
+            r"\b(yes|speaking|this is|that'?s me|it is)\b", re.I
+        )
+        for line in reversed(lines):
+            if pattern.search(line):
+                return line[:QUOTE_MAX_LENGTH]
+        return None
+    if field == "operational_status":
+        if value is False:
+            pattern = re.compile(
+                r"\b(not operating|closed|no longer|not open|shut|stopped|"
+                r"ceased|not running)\b",
+                re.I,
+            )
+        else:
+            pattern = re.compile(
+                r"\b(operating|open|running|active|yes)\b", re.I
+            )
+        for line in reversed(lines):
+            if pattern.search(line):
+                return line[:QUOTE_MAX_LENGTH]
+    tokens = _quote_tokens(value)
+    if not tokens:
+        return None
+    best_line: str | None = None
+    best_score = 0.0
+    for line in reversed(lines):
+        line_tokens = _quote_tokens(line)
+        if not line_tokens:
+            continue
+        overlap = len(tokens & line_tokens) / len(tokens)
+        if overlap > best_score:
+            best_score = overlap
+            best_line = line
+        if best_score >= 0.8:
+            break
+    if best_line is not None and best_score >= 0.3:
+        return best_line[:QUOTE_MAX_LENGTH]
+    return None
+
+
+def fill_evidence(
+    state: dict[str, Any],
+    transcript: list[dict[str, Any]] | None,
+) -> dict[str, Any]:
+    """Ground each saved field with a quote from the contact's own lines."""
+    lines = _contact_lines(transcript)
+    contact_text = " ".join(_normalize_space(line) for line in lines)
+    field_status = state.get("field_status", {})
+    collected = state.get("collected_data", {})
+    evidence = dict(state.get("evidence") or {})
+    for key in EVIDENCE_KEYS:
+        status = field_status.get(key, "unconfirmed")
+        if status == "unconfirmed":
+            evidence.pop(key, None)
+            continue
+        quote = evidence.get(key)
+        if quote and _quote_is_grounded(quote, contact_text):
+            continue
+        found = find_quote_from_transcript(
+            key, status, collected.get(key), transcript
+        )
+        if found:
+            evidence[key] = found
+        else:
+            evidence.pop(key, None)
+    return {**state, "evidence": evidence}

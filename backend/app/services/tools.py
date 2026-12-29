@@ -116,6 +116,7 @@ class VerificationToolbox:
         submission = agent.VerificationSubmission.model_validate(args)
         current = self.call.agent_state or agent.initial_state()
         new_state = agent.merge_submission(current, submission)
+        new_state = agent.fill_evidence(new_state, self.call.transcript or [])
         _check_field_values(new_state)
         self.call.agent_state = new_state
         upsert_verification_result(self.db, self.call)
@@ -137,6 +138,7 @@ class VerificationToolbox:
             "complete": new_state["complete"],
             "field_status": new_state["field_status"],
             "collected_data": new_state["collected_data"],
+            "evidence": new_state.get("evidence", {}),
             "terminal_reason": terminal_reason,
             "high_impact_findings": new_state.get("high_impact_findings", []),
             "note": note,
@@ -169,6 +171,7 @@ class VerificationToolbox:
             # A wrong person, refusal, voicemail, or failed call must not leave
             # verified data behind.
             state = agent.initial_state()
+            state = agent.fill_evidence(state, self.call.transcript or [])
         elif end_args.outcome == CallOutcome.callback_requested:
             state = {**state, "callback_requested": True}
             details = (end_args.callback_details or "").strip()
